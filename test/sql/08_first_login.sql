@@ -36,8 +36,7 @@ BEGIN;
 COMMIT;
 DISCARD ALL;
 
--- The flag stays armed after DISCARD ALL (its default comes from the role
--- settings), so real data access is still blocked -- and, unlike the swallowed
+-- The flag stays armed after DISCARD ALL, so real data access is still blocked -- and, unlike the swallowed
 -- pooler-setup error, this one reaches the client.
 SELECT 1;
 
@@ -47,9 +46,22 @@ CREATE TABLE t_force (i int);
 -- A forced session must not be able to clear the flag itself.
 SET credcheck_internal.force_change_password = false;
 
+-- Setting the same password again is not a password change.
+ALTER USER forced_login PASSWORD 'DummY1passWORD!';
+SELECT 1;
+-- Nor is setting it back before the end of the transaction.
+BEGIN;
+ALTER USER forced_login PASSWORD 'Tempor4rypassWORD!';
+ALTER USER forced_login PASSWORD 'DummY1passWORD!';
+COMMIT;
+SELECT 1;
+
 -- The password change itself is allowed and clears the forced state.
 ALTER USER forced_login PASSWORD 'BrandNew3passWORD!';
 SELECT 1 AS after_password_change;
+-- DISCARD ALL (pgbouncer server_reset_query) does not force it again.
+DISCARD ALL;
+SELECT 1 AS after_discard_all;
 
 -- Reconnect as the superuser to clean up.
 \c - :superuser

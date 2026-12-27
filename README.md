@@ -215,16 +215,19 @@ Make the auth_query function refuse a banned role so PgBouncer denies it:
 -- owned by a role allowed to read pg_authid (SECURITY DEFINER)
 CREATE FUNCTION public.pgbouncer_auth(i_user text)
 RETURNS TABLE(uname text, phash text)
-LANGUAGE sql SECURITY DEFINER AS $$
+LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
   SELECT rolname::text, rolpassword::text
   FROM pg_authid
   WHERE rolname = i_user
     AND rolcanlogin
-    AND NOT credcheck_is_banned(i_user::name)
+    AND NOT public.credcheck_is_banned(i_user::name)
 $$;
 REVOKE ALL ON FUNCTION public.pgbouncer_auth(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.pgbouncer_auth(text) TO <pgbouncer_auth_user>;
 ```
+
+Replace `public.credcheck_is_banned` if credcheck is installed in another schema.
 
 Because `pgbouncer_auth()` is SECURITY DEFINER, `credcheck_is_banned()` is
 executed with the privileges of the function owner: if the owner is not a
@@ -525,7 +528,7 @@ applied to the history, and written to the WAL, when the transaction commits:
 The functions `pg_password_history_reset()` and `pg_password_history_timestamp()`
 are not transactional, they change the history immediately.
 
-The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
+The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart, the entries of the history are kept; if the new size is lower than the number of entries the oldest ones are removed. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
 
 Two settings allow to control the behavior of this feature:
 
@@ -780,6 +783,9 @@ test=> SELECT count(1) FROM pg_stat_activity;
      6
 (1 row)
 ```
+The new password must be different from the current one. Use the
+[password reuse policy](#password-reuse-policy) to also reject older passwords.
+
 You can also force any user to change his password at any time using:
 ```
 ALTER USER user1 SET credcheck_internal.force_change_password = true;
@@ -829,6 +835,7 @@ END;
 $$
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 ;
 
 -- trigger definition
@@ -838,6 +845,15 @@ CREATE EVENT TRIGGER valid_until_warning
 ALTER EVENT TRIGGER valid_until_warning ENABLE ALWAYS;
 ```
 This DDL is also provided in the separated file `event_trigger.sql`.
+
+The `SET search_path` clause is mandatory: the function is executed with the
+privileges of the superuser that created it at each connection, without it a
+user able to create a function in any schema can become superuser. If you have
+installed a previous version of this function without this clause, execute
+`event_trigger.sql` again in all databases, template databases included, or:
+```
+ALTER FUNCTION warning_valid_until() SET search_path = pg_catalog, pg_temp;
+```
 
 ### [Password masking in logs](#password-masking-in-logs)
 
@@ -857,11 +873,18 @@ are not affected, and the following are masked:
 
 - the value of a `PASSWORD` clause written as a string literal (`'...'`,
   `E'...'`) or a dollar-quoted string (`$tag$...$tag$`), which also covers
-  FDW options such as `OPTIONS (password '...')`;
+  FDW options such as `OPTIONS (password '...')`. The erroneous form
+  `PASSWORD = '...'`, rejected by PostgreSQL but logged, is masked too;
 - the same clauses inside the body of a `DO` block, a routine body or any other
   string literal or dollar-quoted string that contains the word `password`;
 - every literal argument of `pg_check_password()`, and named arguments called
-  `password` (`password => '...'`).
+  `password` (`password => '...'`);
+- the bind parameters logged for a statement that calls `pg_check_password()`.
+
+The text of the utility statements is also masked for the extensions that keep
+it, like `pg_stat_statements`. With `pg_stat_statements.track = 'all'` this only
+works for the statements executed by a function or a `DO` block when credcheck is
+loaded last: `shared_preload_libraries = 'pg_stat_statements,credcheck'`.
 
 Masking can only work on the text of the statement. It can not detect a
 password that is not written as the value of one of these constructs, for

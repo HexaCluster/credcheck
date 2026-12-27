@@ -40,9 +40,11 @@
 #endif
 #include "catalog/catalog.h"
 #include "catalog/indexing.h"
+#include "catalog/objectaccess.h"
 #include "catalog/pg_auth_members.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_db_role_setting.h"
+#include "commands/extension.h"
 #include "commands/user.h"
 #include "common/int.h"
 #if PG_VERSION_NUM >= 140000
@@ -54,6 +56,7 @@
 #include "common/sha2.h"
 #include "executor/spi.h"
 #include "libpq/auth.h"
+#include "libpq/crypt.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
@@ -359,6 +362,7 @@ PG_MODULE_MAGIC;
 static check_password_hook_type prev_check_password_hook = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static object_access_hook_type prev_object_access_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 #if PG_VERSION_NUM >= 150000
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
@@ -469,6 +473,8 @@ extern void _PG_init(void);
 extern void _PG_fini(void);
 static void cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO);
 static void cc_ExecutorStart(QueryDesc *queryDesc, int eflags);
+static void cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
+							 int subId, void *arg);
 
 static void flush_password_history(void);
 static pgphEntry *pgph_entry_alloc(pgphHashKey *key, TimestampTz password_date);
@@ -483,6 +489,7 @@ static void pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey);
 static int32 pgph_tab_count(void);
 static void pgph_msync(int flags);
 static pgphEntry *pgph_slurp_legacy(int32 *n_out);
+static pgphEntry *pgph_slurp_resized(int32 *n_out);
 static pgafEntry *pgaf_entry_alloc(pgafHashKey *key, float failure_count);
 #if PG_VERSION_NUM >= 150000
 static void pghist_shmem_request(void);
@@ -595,6 +602,8 @@ static bool force_change_password = false;
 static int	fc_lift_nestlevel = 0;
 static bool disallow_change_password = false;
 static bool superuser_nocheck = false;
+/* true while a statement exempted by superuser_nocheck is executed */
+static bool nocheck_running = false;
 
 #if PG_VERSION_NUM >= 120000
 /*
@@ -1514,7 +1523,9 @@ password_guc(void)
 
 	DefineCustomBoolVariable("credcheck_internal.force_change_password",
 				gettext_noop("force the user to change his password"),
-				NULL, &force_change_password, false, PGC_SUSET, 0,
+				NULL, &force_change_password, false, PGC_SUSET,
+				/* DISCARD ALL must not bring back the value set at login */
+				GUC_NO_RESET_ALL,
 				NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("credcheck.disallow_change_password",
@@ -2094,8 +2105,8 @@ ph_shared_save(const PhPendingOp *op)
 		{
 			if (!remove[_i])
 				continue;
-			elog(DEBUG1, "removing entry from the history (%s, %s)",
-				 entries[_i]->key.rolename, entries[_i]->key.password_hash);
+			elog(DEBUG1, "removing entry from the history (%s)",
+				 entries[_i]->key.rolename);
 #if PG_VERSION_NUM >= 150000
 			credcheck_xlog_pwd_remove(entries[_i]->key.rolename,
 									  entries[_i]->key.password_hash);
@@ -2114,8 +2125,8 @@ ph_shared_save(const PhPendingOp *op)
 	strlcpy(key.password_hash, op->password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
 	if (pgph_tab_find(&key) == NULL && pgph_entry_alloc(&key, op->date) != NULL)
 	{
-		elog(DEBUG1, "Add new entry in history hash table: (%s, '%s', '%s')",
-			 op->rolename, op->password_hash, timestamptz_to_str(op->date));
+		elog(DEBUG1, "Add new entry in history hash table: (%s, '%s')",
+			 op->rolename, timestamptz_to_str(op->date));
 #if PG_VERSION_NUM >= 150000
 		credcheck_xlog_pwd_add(op->rolename, op->password_hash, op->date);
 #endif
@@ -2178,6 +2189,35 @@ ph_queue(PhOpKind kind, const char *rolename, const char *newname,
 	ph_pending = lappend(ph_pending, op);
 
 	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * Queue the history changes of an ALTER ROLE ... RENAME or DROP ROLE that has
+ * been executed. They do not depend on the policy: entries left under the old
+ * name would no longer apply to the role.
+ */
+static void
+ph_queue_role_change(Node *parsetree)
+{
+	if (IsA(parsetree, RenameStmt))
+	{
+		RenameStmt *stmt = (RenameStmt *) parsetree;
+
+		if (stmt->renameType == OBJECT_ROLE && stmt->newname != NULL)
+			ph_queue(PH_OP_RENAME, stmt->subname, stmt->newname, NULL);
+	}
+	else if (IsA(parsetree, DropRoleStmt))
+	{
+		ListCell   *item;
+
+		foreach(item, ((DropRoleStmt *) parsetree)->roles)
+		{
+			RoleSpec   *rolspec = lfirst(item);
+
+			if (rolspec->rolename != NULL)
+				ph_queue(PH_OP_DROP, rolspec->rolename, NULL, NULL);
+		}
+	}
 }
 
 /* Does the list of names contain this one? */
@@ -2393,8 +2433,7 @@ check_password_reuse(const char *username, Oid roleid, const char *password)
 		ph_password_hash(password, roleid) : NULL;
 	legacy_password = ph_legacy_password_hash(password, username);
 
-	elog(DEBUG1, "Looking for registered password = '%s' or '%s' for username = '%s'",
-		 encrypted_password ? encrypted_password : "", legacy_password, username);
+	elog(DEBUG1, "Looking for a registered password for username = '%s'", username);
 
 	local = ph_effective_history(username, &n);
 	for (i = 0; i < n && !found; i++)
@@ -2545,8 +2584,14 @@ check_password(const char *username, const char *password,
 #ifdef USE_CRACKLIB
 			const char *reason;
 #endif
-			/* don't do any password check if the role is whitelisted */
-			if (is_in_whitelist((char *)username, username_whitelist))
+			/*
+			 * Don't do any password check if the role is whitelisted or if the
+			 * statement is exempted by credcheck.superuser_nocheck. Do not call
+			 * superuser() here: a role that changes its own password can be
+			 * temporarily elevated by cc_ProcessUtility().
+			 */
+			if (nocheck_running ||
+				is_in_whitelist((char *)username, username_whitelist))
 				break;
 
 			username_check(username, password);
@@ -2572,6 +2617,11 @@ check_password(const char *username, const char *password,
 						errmsg(gettext_noop("password type is not a plain text"))));
 			break;
 	}
+
+	/* Continue with the checks of the other modules, passwordcheck for example */
+	if (prev_check_password_hook)
+		prev_check_password_hook(username, password, password_type,
+								 validuntil_time, validuntil_null);
 }
 
 /*
@@ -3381,6 +3431,9 @@ _PG_init(void)
 
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = cc_ExecutorStart;
+
+	prev_object_access_hook = object_access_hook;
+	object_access_hook = cc_object_access;
 }
 
 void
@@ -3399,6 +3452,7 @@ _PG_fini(void)
 #endif
 	shmem_startup_hook = prev_shmem_startup_hook;
 	ClientAuthentication_hook = prev_ClientAuthentication;
+	object_access_hook = prev_object_access_hook;
 }
 
 /*
@@ -3499,6 +3553,41 @@ alter_role_has_password(AlterRoleStmt *stmt)
 	return false;
 }
 
+/* Return true if 'password' is the password currently stored for the role. */
+static bool
+is_current_password(const char *rolename, const char *password)
+{
+	HeapTuple	tuple;
+	Datum		datum;
+	bool		isnull;
+	bool		same = false;
+
+	tuple = SearchSysCache1(AUTHNAME, CStringGetDatum(rolename));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+
+	datum = SysCacheGetAttr(AUTHNAME, tuple, Anum_pg_authid_rolpassword, &isnull);
+	if (!isnull)
+	{
+		char	   *shadow = TextDatumGetCString(datum);
+#if PG_VERSION_NUM >= 150000
+		const char *logdetail = NULL;
+#else
+		char	   *logdetail = NULL;
+#endif
+
+		if (get_password_type(password) != PASSWORD_TYPE_PLAINTEXT)
+			same = (strcmp(shadow, password) == 0);
+		else
+			same = (plain_crypt_verify(rolename, shadow, password,
+									   &logdetail) == STATUS_OK);
+		pfree(shadow);
+	}
+	ReleaseSysCache(tuple);
+
+	return same;
+}
+
 static void
 cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 {
@@ -3516,9 +3605,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	 */
 	char	   *hist_save_user = NULL;
 	char	   *hist_save_password = NULL;
-	char	   *hist_rename_old = NULL;
-	char	   *hist_rename_new = NULL;
-	List	   *hist_drop_users = NIL;
+	Node	   *role_change = NULL;	/* RENAME or DROP ROLE statement */
 	/* Same for lifting a forced password change (issue #90). */
 	Oid			force_reset_roleid = InvalidOid;
 
@@ -3532,6 +3619,20 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	if (no_password_logging && context == PROCESS_UTILITY_TOPLEVEL &&
 		query_has_password(queryString))
 		mask_passwords((char *) queryString);
+
+	/*
+	 * The text of a statement executed by a function or a DO block can be a
+	 * constant or be reused: give a masked copy to the next modules. Not for
+	 * the scripts of extensions, that are given as a whole for each statement.
+	 */
+	if (no_password_logging && context != PROCESS_UTILITY_TOPLEVEL &&
+		!creating_extension && query_has_password(queryString))
+	{
+		char	   *masked = pstrdup(queryString);
+
+		mask_passwords(masked);
+		queryString = masked;
+	}
 
 	/*
 	 * Remember the last executed statement for the lastlog view: utility
@@ -3573,12 +3674,39 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		}
 
 		/*
+		 * Look at the statement before it is executed: after a ROLLBACK, for
+		 * example, its memory can be released.
+		 */
+		if (IsA(parsetree, RenameStmt) || IsA(parsetree, DropRoleStmt))
+			role_change = parsetree;
+
+		/*
 		 * no check at all if the user is superuser
 		 * and superuser_nocheck is enabled
 		 */
 		if (superuser() && superuser_nocheck)
 		{
-			cc_run_utility(PEL_PROCESSUTILITY_ARGS);
+			bool		save_nocheck = nocheck_running;
+
+			nocheck_running = (IsA(parsetree, CreateRoleStmt) ||
+							   IsA(parsetree, AlterRoleStmt));
+			PG_TRY();
+			{
+				cc_run_utility(PEL_PROCESSUTILITY_ARGS);
+			}
+			PG_CATCH();
+			{
+				nocheck_running = save_nocheck;
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+			nocheck_running = save_nocheck;
+
+#if PG_VERSION_NUM >= 120000
+			/* the password history must follow the role in all cases */
+			if (role_change != NULL)
+				ph_queue_role_change(role_change);
+#endif
 			return;
 		}
 
@@ -3643,12 +3771,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				
 					/* check the validity of the username */
 					username_check(stmt->newname, NULL);
-
-#if PG_VERSION_NUM >= 120000
-					/* rename the user in the history table once renamed */
-					hist_rename_old = pstrdup(stmt->subname);
-					hist_rename_new = pstrdup(stmt->newname);
-#endif
 				}
 				break;
 			}
@@ -3721,6 +3843,22 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("you must change your password first."))));
 
+				/*
+				 * Only one change per transaction, or the initial password could
+				 * be set back before the commit.
+				 */
+				if (force_change_password && fc_lift_nestlevel > 0)
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("the password has already been changed in this transaction."))));
+
+				/* Setting the same password again is not a change either. */
+				if (force_change_password &&
+					is_current_password(stmt->role->rolename, strVal(dpassword->arg)))
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("the new password must be different from the current one."))));
+
 #if PG_VERSION_NUM >= 120000
 				/* check the password set */
 				if (dpassword && dpassword->arg)
@@ -3746,10 +3884,12 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				/*
 				 * when the user change his password, automatically set the valid until
 				 * date to now() + password_valid_until days if password_valid_until is set.
-				 * Skipped during binary upgrade and for roles in
+				 * Any other ALTER ROLE must not touch it, or an expired password would
+				 * become valid again. Skipped during binary upgrade and for roles in
 				 * credcheck.whitelist_password_valid.
 				 */
-				if (!dvalidUntil && password_valid_until > 0 && !skip_valid_policy)
+				if (!dvalidUntil && dpassword != NULL && dpassword->arg != NULL
+					&& password_valid_until > 0 && !skip_valid_policy)
 				{
 					Timestamp dt_now = GetCurrentTimestamp();
 					struct pg_tm tt, *tm = &tt;
@@ -3786,7 +3926,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					 * own role, otherwise privileged options (SUPERUSER, CREATEROLE, ...)
 					 * would run as the bootstrap superuser.
 					 */
-					if (!superuser() && dpassword != NULL && !has_other_option
+					if (!superuser() && !has_other_option
 						&& get_rolespec_oid(stmt->role, false) == GetUserId())
 						use_superuser_priv = true;
 				}
@@ -3964,24 +4104,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				break;
 			}
 
-#if PG_VERSION_NUM >= 120000
-			case T_DropRoleStmt:
-			{
-				DropRoleStmt *stmt = (DropRoleStmt *)parsetree;
-				ListCell   *item;
-
-				/* the history is removed only once the roles are dropped */
-				foreach(item, stmt->roles)
-				{
-					RoleSpec   *rolspec = lfirst(item);
-
-					if (rolspec->rolename != NULL)
-						hist_drop_users = lappend(hist_drop_users,
-												  pstrdup(rolspec->rolename));
-				}
-				break;
-			}
-#endif
 			default:
 				break;
 		}
@@ -4027,15 +4149,9 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		memset(hist_save_password, 0, strlen(hist_save_password));
 		pfree(hist_save_password);
 	}
-	if (hist_rename_old != NULL)
-		ph_queue(PH_OP_RENAME, hist_rename_old, hist_rename_new, NULL);
-	if (hist_drop_users != NIL)
-	{
-		ListCell   *item;
-
-		foreach(item, hist_drop_users)
-			ph_queue(PH_OP_DROP, (char *) lfirst(item), NULL, NULL);
-	}
+	/* rename or remove the roles in the history once it is done */
+	if (role_change != NULL)
+		ph_queue_role_change(role_change);
 #endif
 	if (force_reset_roleid != InvalidOid)
 	{
@@ -4435,6 +4551,92 @@ pgph_slurp_legacy(int32 *n_out)
 	return buf;
 }
 
+/* qsort comparator, most recent password first */
+static int
+pgph_newest_first_cmp(const void *lhs, const void *rhs)
+{
+	TimestampTz l = ((const pgphEntry *) lhs)->password_date;
+	TimestampTz r = ((const pgphEntry *) rhs)->password_date;
+
+	if (l > r)
+		return -1;
+	else if (l < r)
+		return +1;
+	return 0;
+}
+
+/*
+ * The layout of the store depends on credcheck.history_max_size. When this
+ * parameter has changed since the store was created, read its entries into a
+ * malloc'd array so that the caller can insert them into the new store, or the
+ * change would silently erase the history and disable the reuse policy. If the
+ * new store is smaller the oldest passwords are lost. Returns NULL (and *n_out
+ * = 0) when there is nothing to convert. As for pgph_slurp_legacy(), it must
+ * run before the file is mapped because the file is resized at that time.
+ */
+static pgphEntry *
+pgph_slurp_resized(int32 *n_out)
+{
+	FILE	   *f;
+	PgphMmapHeader hdr;
+	PgphSlot	slot;
+	pgphEntry  *buf;
+	int32		n = 0;
+	uint32		i;
+
+	*n_out = 0;
+
+	f = AllocateFile(PGPH_DUMP_FILE, PG_BINARY_R);
+	if (f == NULL)
+		return NULL;
+
+	if (fread(&hdr, sizeof(hdr), 1, f) != 1
+		|| hdr.magic != PGPH_MMAP_MAGIC || hdr.version != PGPH_MMAP_VERSION
+		|| hdr.capacity == (uint32) pgph_max
+		|| hdr.capacity == 0 || hdr.capacity > INT_MAX / 1024
+		|| hdr.nbuckets != hdr.capacity
+		|| hdr.nused <= 0 || hdr.nused > (int32) hdr.capacity
+		|| fseeko(f, (off_t) pgph_slots_off(hdr.nbuckets), SEEK_SET) != 0)
+	{
+		FreeFile(f);
+		return NULL;
+	}
+
+	buf = (pgphEntry *) malloc((Size) hdr.nused * sizeof(pgphEntry));
+	if (buf == NULL)
+	{
+		/* do not go further, the history would be erased */
+		ereport(FATAL,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("credcheck: out of memory resizing the password history")));
+	}
+
+	for (i = 0; i < hdr.capacity && n < hdr.nused; i++)
+	{
+		if (fread(&slot, sizeof(slot), 1, f) != 1)
+			break;
+		if (slot.used)
+			buf[n++] = slot.entry;
+	}
+	FreeFile(f);
+
+	if (n > pgph_max)
+	{
+		qsort(buf, n, sizeof(pgphEntry), pgph_newest_first_cmp);
+		ereport(WARNING,
+				(errmsg("credcheck: the %d oldest entries of the password history are removed",
+						n - pgph_max),
+				 errhint("credcheck.history_max_size is lower than the number of entries.")));
+		n = pgph_max;
+	}
+	ereport(LOG,
+			(errmsg("credcheck: password history resized from %u to %d entries, %d in use",
+					hdr.capacity, pgph_max, n)));
+
+	*n_out = n;
+	return buf;
+}
+
 /*
  * Estimate anonymous shared memory: only the control struct lives in shared
  * memory now; the hash table itself is the memory-mapped file.
@@ -4540,6 +4742,8 @@ pgph_shmem_startup(void)
 		}
 
 		migrated = pgph_slurp_legacy(&migrated_n);
+		if (migrated == NULL)
+			migrated = pgph_slurp_resized(&migrated_n);
 	}
 
 	/* Attach the memory-mapped store (every process maps it locally). */
@@ -4555,7 +4759,7 @@ pgph_shmem_startup(void)
 			  && pgph_hdr->capacity == (uint32) pgph_max))
 			pgph_tab_init();
 
-		/* Re-insert migrated legacy entries, if any. */
+		/* Re-insert the entries of a legacy or resized store, if any. */
 		if (migrated != NULL)
 		{
 			int32	i;
@@ -5145,6 +5349,46 @@ dollar_quote_end(char *body, char *end, const char *tag, size_t taglen)
 }
 
 /*
+ * Mask the passwords in the body of an escape string constant (E'...'), as in
+ * EXECUTE E'ALTER ROLE x PASSWORD \'secret\''. The quotes of the embedded SQL
+ * can be written in many ways here, so everything that follows a PASSWORD
+ * keyword and something that looks like a quote is masked.
+ */
+static void
+mask_estr_body(char *p, char *end)
+{
+	for (; end - p > 8; p++)
+	{
+		char	   *v;
+
+		if (pg_strncasecmp(p, "password", 8) != 0)
+			continue;
+
+		v = p + 8;
+		while (v < end)
+		{
+			if (isspace((unsigned char) *v) || *v == '=' || *v == '>' || *v == ':')
+				v++;
+			else if (end - v >= 2 && *v == '\\' && strchr("nrt", v[1]) != NULL)
+				v += 2;
+			else
+				break;
+		}
+		/* E'..' or U&'..' inside the string */
+		if (end - v >= 2 && (*v == 'E' || *v == 'e') && (v[1] == '\'' || v[1] == '\\'))
+			v++;
+		else if (end - v >= 2 && (*v == 'U' || *v == 'u') && v[1] == '&')
+			v += 2;
+
+		if (v < end && (*v == '\'' || *v == '\\' || *v == '$'))
+		{
+			memset(v, '.', end - v);
+			return;
+		}
+	}
+}
+
+/*
  * Handle a string literal of quote length q starting at p (on its first
  * quote). The body is masked when 'mask' is true, otherwise scanned again as
  * SQL if it may contain a password. Returns the position after the literal.
@@ -5174,7 +5418,9 @@ lex_string(char *p, char *end, int q, bool estr, bool mask, int depth)
 		}
 		if (is_quote_run(b, end, q))
 		{
-			if (!mask && !estr && depth < MASK_MAX_DEPTH
+			if (!mask && estr)
+				mask_estr_body(body, b);
+			else if (!mask && depth < MASK_MAX_DEPTH
 				&& range_has_password(body, b))
 				mask_sql(body, b, 2 * q, depth + 1);
 			return b + q;
@@ -5184,7 +5430,9 @@ lex_string(char *p, char *end, int q, bool estr, bool mask, int depth)
 		b++;
 	}
 	/* unterminated (for example truncated text): handled up to the end */
-	if (!mask && !estr && depth < MASK_MAX_DEPTH && range_has_password(body, end))
+	if (!mask && estr)
+		mask_estr_body(body, end);
+	else if (!mask && depth < MASK_MAX_DEPTH && range_has_password(body, end))
 		mask_sql(body, end, 2 * q, depth + 1);
 	return end;
 }
@@ -5226,6 +5474,9 @@ mask_password_value(char *p, char *end, int q, int depth)
 	if (end - lit >= 2 && ((lit[0] == '=' && lit[1] == '>') ||
 						   (lit[0] == ':' && lit[1] == '=')))
 		lit = skip_ws_comments(lit + 2, end);
+	/* PASSWORD = '...' is a common mistake: rejected, but the text is logged */
+	else if (lit < end && *lit == '=')
+		lit = skip_ws_comments(lit + 1, end);
 
 	if (lit < end && (*lit == 'E' || *lit == 'e') && is_quote_run(lit + 1, end, q))
 	{
@@ -5277,7 +5528,8 @@ mask_sql(char *p, char *end, int q, int depth)
 		/* quoted identifier */
 		if (c == '"')
 		{
-			p++;
+			char	   *start = ++p;
+
 			while (p < end)
 			{
 				if (*p == '"')
@@ -5288,6 +5540,9 @@ mask_sql(char *p, char *end, int q, int depth)
 						continue;
 					}
 					p++;
+					/* "password" is also a valid name for an option */
+					if (p - start == 9 && pg_strncasecmp(start, "password", 8) == 0)
+						p = mask_password_value(p, end, q, depth);
 					break;
 				}
 				p++;
@@ -5384,6 +5639,39 @@ mask_passwords(char *s)
 	mask_sql(s, s + strlen(s), 1, 0);
 }
 
+/* Case-insensitive search of a call to pg_check_password(). */
+static bool
+calls_check_password(const char *s)
+{
+	if (s == NULL)
+		return false;
+	for (; *s; s++)
+	{
+		if (pg_strncasecmp(s, "pg_check_password", 17) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Mask, in place, all the string literals found in 's'. */
+static void
+mask_literals(char *s)
+{
+	char	   *end;
+
+	if (s == NULL)
+		return;
+
+	end = s + strlen(s);
+	while (s < end)
+	{
+		if (*s == '\'')
+			s = lex_string(s, end, 1, false, true, 0);
+		else
+			s++;
+	}
+}
+
 static void
 fix_log(ErrorData *edata)
 {
@@ -5395,6 +5683,18 @@ fix_log(ErrorData *edata)
 		 * log level: log_statement / log_min_duration_statement emit at LOG,
 		 * policy violations and other failures at ERROR.
 		 */
+		/*
+		 * The values of the bind parameters are logged in the detail or the
+		 * context ("Parameters: $1 = '...'"), without the word password.
+		 */
+		if (calls_check_password(edata->message) ||
+			calls_check_password(debug_query_string))
+		{
+			mask_literals(edata->detail);
+			mask_literals(edata->detail_log);
+			mask_literals(edata->context);
+		}
+
 		if (query_has_password(edata->message))
 			mask_passwords(edata->message);
 		if (query_has_password(edata->detail))
@@ -5909,6 +6209,32 @@ pg_banned_role_internal(FunctionCallInfo fcinfo)
 	LWLockRelease(pgaf->lock);
 }
 
+/*
+ * Is the plan the one of the statement sent by the client? With the extended
+ * protocol debug_query_string is a copy of the source text, and fix_log() may
+ * have replaced it by a copy with the passwords masked.
+ */
+static bool
+is_client_query(const char *source)
+{
+	char	   *masked;
+	bool		same;
+
+	if (source == NULL || debug_query_string == NULL)
+		return false;
+	if (source == debug_query_string || strcmp(source, debug_query_string) == 0)
+		return true;
+	if (strlen(source) != strlen(debug_query_string) || !query_has_password(source))
+		return false;
+
+	masked = pstrdup(source);
+	mask_passwords(masked);
+	same = (strcmp(masked, debug_query_string) == 0);
+	pfree(masked);
+
+	return same;
+}
+
 static void
 cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
@@ -5937,14 +6263,10 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 	/*
 	 * Remember the last executed query for the lastlog view: only a statement
-	 * sent by the client, not those executed by a function through SPI. With
-	 * the extended protocol debug_query_string is a copy of the source text,
-	 * hence the string comparison.
+	 * sent by the client, not those executed by a function through SPI.
 	 */
-	if (ll_utility_depth == 0
-		&& queryDesc->sourceText != NULL && debug_query_string != NULL
-		&& (queryDesc->sourceText == debug_query_string
-			|| strcmp(queryDesc->sourceText, debug_query_string) == 0))
+	if (lastlog_enabled && lastlog_track_query && ll_utility_depth == 0
+		&& is_client_query(queryDesc->sourceText))
 		lastlog_track_last_query(queryDesc->sourceText,
 								 queryDesc->plannedstmt->stmt_location,
 								 queryDesc->plannedstmt->stmt_len);
@@ -5956,6 +6278,34 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		standard_ExecutorStart(queryDesc, eflags);
 
 	elog(DEBUG1, "End of cc_ExecutorStart()");
+}
+
+/*
+ * The function call sub-protocol (fastpath, PQfn() in libpq) executes a
+ * function without going through ProcessUtility or ExecutorStart, and without
+ * query string. Block it too when a password change is forced, otherwise any
+ * function that can read data could be called.
+ *
+ * There is no hook for the message itself but the server reports the execution
+ * of the function here. The call is recognized by the absence of query string
+ * and of error context: the functions executed by a login event trigger, which
+ * have no query string either and must be allowed, are called from a PL or SPI
+ * that has set an error context.
+ */
+static void
+cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
+				 int subId, void *arg)
+{
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classId, objectId, subId, arg);
+
+	if (access == OAT_FUNCTION_EXECUTE && force_change_password
+		&& MyProcPort != NULL && NOT_IN_PARALLEL_WORKER
+		&& debug_query_string == NULL && error_context_stack == NULL
+		&& !is_in_whitelist(MyProcPort->user_name, username_whitelist))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg(gettext_noop("you must change your password first."))));
 }
 
 /*

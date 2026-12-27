@@ -209,3 +209,19 @@ SELECT rolname, rolvaliduntil between now() + '29 days'::interval and now() + '3
 DROP FUNCTION change_cached_plan();
 DROP USER cached_plan;
 SET credcheck.password_valid_until TO DEFAULT;
+
+-- An ALTER ROLE that does not change the password must not make an expired
+-- password valid again.
+CREATE USER expired PASSWORD 'Exp1redPass' VALID UNTIL '2020-01-01';
+CREATE ROLE expired_group;
+SET credcheck.password_valid_until TO 30;
+ALTER USER expired CONNECTION LIMIT 5;
+ALTER USER expired PASSWORD NULL;
+ALTER GROUP expired_group ADD USER expired;
+SELECT rolname, rolvaliduntil < now() AS still_expired, rolvaliduntil IS NULL AS no_expiry
+  FROM pg_roles WHERE rolname IN ('expired', 'expired_group') ORDER BY rolname;
+ALTER USER expired PASSWORD 'Exp1redPass2';
+SELECT rolname, rolvaliduntil > now() AS renewed FROM pg_roles WHERE rolname = 'expired';
+SET credcheck.password_valid_until TO DEFAULT;
+DROP USER expired;
+DROP ROLE expired_group;

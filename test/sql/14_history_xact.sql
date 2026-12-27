@@ -123,3 +123,25 @@ DROP USER hx_s;
 
 DROP VIEW hx;
 SELECT pg_password_history_reset();
+
+--
+-- The history must follow the role when the checks do not apply: statement run
+-- with superuser_nocheck or new name in the whitelist.
+--
+SELECT pg_password_history_reset() >= 0 AS reset;
+SET credcheck.password_reuse_history = 3;
+CREATE USER hist_nocheck PASSWORD 'N0checkPwd1';
+SET credcheck.superuser_nocheck = on;
+ALTER USER hist_nocheck RENAME TO hist_renamed;
+RESET credcheck.superuser_nocheck;
+SELECT rolename FROM pg_password_history ORDER BY 1;
+ALTER USER hist_renamed PASSWORD 'N0checkPwd1';       -- error, reuse
+SET credcheck.whitelist = 'hist_white';
+ALTER USER hist_renamed RENAME TO hist_white;
+RESET credcheck.whitelist;
+SELECT rolename FROM pg_password_history ORDER BY 1;
+SET credcheck.superuser_nocheck = on;
+DROP USER hist_white;
+RESET credcheck.superuser_nocheck;
+SELECT count(*) FROM pg_password_history;
+RESET credcheck.password_reuse_history;

@@ -52,6 +52,18 @@ DO 'BEGIN CREATE ROLE gina LOGIN PASSWORD ''D0quotedPwd!''; END';
 -- Issue #88: arguments of pg_check_password(), positional and named.
 SELECT pg_check_password('erin', 'Ch3ckedPwd!');
 SELECT pg_check_password(username => 'erin', password => 'Ch3ckedPwd!');
+-- Equal sign after the keyword: syntax error, but the statement is logged.
+ALTER ROLE erin PASSWORD = 'Equ4lPwd!';
+-- Escape string constant that contains the statement.
+DO $$ BEGIN EXECUTE E'ALTER ROLE erin PASSWORD \'EstrPwd!\''; END $$;
+DO E'BEGIN ALTER ROLE erin PASSWORD \x27Estr2Pwd!\x27; END';
+-- Quoted option name.
+CREATE FOREIGN DATA WRAPPER mask_fdw;
+CREATE SERVER mask_srv FOREIGN DATA WRAPPER mask_fdw;
+CREATE USER MAPPING FOR erin SERVER mask_srv OPTIONS ("password" 'Qu0tedPwd!');
+DROP FOREIGN DATA WRAPPER mask_fdw CASCADE;
+-- An escape string mentioning "password" is left alone.
+SELECT E'the password is\tnot here' AS note;
 -- Data mentioning "password" in a dollar-quoted string is left alone.
 SELECT $$the password is not here$$ AS note;
 -- A positional parameter is not a dollar quote.

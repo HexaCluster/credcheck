@@ -28,6 +28,7 @@ END;
 $$
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 ;
 
 -- trigger definition
