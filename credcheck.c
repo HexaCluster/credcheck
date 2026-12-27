@@ -518,6 +518,9 @@ static float save_auth_failure(Port *port, Oid userid);
 static void remove_auth_failure(const char *username, Oid userid);
 static void pg_banned_role_internal(FunctionCallInfo fcinfo);
 static void set_force_change_password(Oid databaseid, Oid roleid, char *valuestr);
+static void fc_xact_callback(XactEvent event, void *arg);
+static void fc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+								SubTransactionId parentSubid, void *arg);
 
 /* Username flags*/
 static int username_min_length = 1;
@@ -580,6 +583,13 @@ static int password_valid_max = 0;
 static int auth_delay_milliseconds = 0;
 static bool password_change_first_login = false;
 static bool force_change_password = false;
+
+/*
+ * Nesting level of the transaction in which the session has done its forced
+ * password change, 0 when there is none. The restriction is lifted when that
+ * transaction commits, see fc_xact_callback().
+ */
+static int	fc_lift_nestlevel = 0;
 static bool disallow_change_password = false;
 static bool superuser_nocheck = false;
 
@@ -3336,6 +3346,9 @@ _PG_init(void)
 	RegisterXactCallback(ph_xact_callback, NULL);
 	RegisterSubXactCallback(ph_subxact_callback, NULL);
 #endif
+	/* lift a forced password change when the change is committed */
+	RegisterXactCallback(fc_xact_callback, NULL);
+	RegisterSubXactCallback(fc_subxact_callback, NULL);
 	prev_check_password_hook = check_password_hook;
 	check_password_hook = check_password;
 #if PG_VERSION_NUM >= 150000
@@ -4015,12 +4028,12 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		set_force_change_password(InvalidOid, force_reset_roleid, NULL);
 
 		/*
-		 * Clear the flag for this session through the GUC machinery so that
-		 * it is restored if the transaction that changed the password aborts.
+		 * The flag of this session is only cleared when the transaction
+		 * commits: until then the password is not changed and the session
+		 * must not be able to do anything else, it could roll back after.
 		 */
-		(void) set_config_option("credcheck_internal.force_change_password",
-								 "off", PGC_SUSET, PGC_S_SESSION,
-								 GUC_ACTION_SET, true, 0, false);
+		if (fc_lift_nestlevel == 0)
+			fc_lift_nestlevel = GetCurrentTransactionNestLevel();
 	}
 
 	/*
@@ -5932,6 +5945,49 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		standard_ExecutorStart(queryDesc, eflags);
 
 	elog(DEBUG1, "End of cc_ExecutorStart()");
+}
+
+/*
+ * Lift the forced password change of the session when the transaction that
+ * changed the password commits. Done through the GUC machinery in the
+ * pre-commit phase, so that the flag comes back if the commit fails.
+ */
+static void
+fc_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_PRE_COMMIT:
+			if (fc_lift_nestlevel > 0)
+				(void) set_config_option("credcheck_internal.force_change_password",
+										 "off", PGC_SUSET, PGC_S_SESSION,
+										 GUC_ACTION_SET, true, 0, false);
+			fc_lift_nestlevel = 0;
+			break;
+		case XACT_EVENT_PARALLEL_PRE_COMMIT:
+		case XACT_EVENT_PRE_PREPARE:
+			break;
+		default:
+			/* commit, abort or prepare done */
+			fc_lift_nestlevel = 0;
+			break;
+	}
+}
+
+/* Follow the subtransaction that has done the forced password change. */
+static void
+fc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+
+	if (fc_lift_nestlevel < level)
+		return;
+
+	if (event == SUBXACT_EVENT_COMMIT_SUB)
+		fc_lift_nestlevel = level - 1;
+	else if (event == SUBXACT_EVENT_ABORT_SUB)
+		fc_lift_nestlevel = 0;
 }
 
 static void

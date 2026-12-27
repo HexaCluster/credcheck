@@ -35,8 +35,15 @@ ALTER USER issue90 CONNECTION LIMIT 3;                -- error, not a password c
 ALTER USER issue90 PASSWORD NULL;                     -- error, not a password change
 BEGIN;
 ALTER USER issue90 PASSWORD 'Iss90Rolled1!';
+SELECT 1;                                             -- error, change not committed
 ROLLBACK;
 SELECT 1;                                             -- error, change rolled back
+BEGIN;
+SAVEPOINT s1;
+ALTER USER issue90 PASSWORD 'Iss90Rolled2!';
+ROLLBACK TO s1;
+COMMIT;
+SELECT 1;                                             -- error, rolled back to the savepoint
 ALTER USER issue90 PASSWORD 'Iss90Changed1!';         -- the real change
 SELECT 1 AS after_password_change;
 \c - :superuser
