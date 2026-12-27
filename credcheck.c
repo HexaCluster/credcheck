@@ -3503,6 +3503,17 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 		lastlog_track_last_query(queryString, pstmt->stmt_location,
 								 pstmt->stmt_len);
 
+	/*
+	 * In an aborted transaction block the only statements that get here are
+	 * the ones ending the transaction or rolling back to a savepoint. There
+	 * is nothing to check for them and the catalogs must not be accessed.
+	 */
+	if (IsAbortedTransactionBlockState())
+	{
+		cc_run_utility(PEL_PROCESSUTILITY_ARGS);
+		return;
+	}
+
 	/* If real user connection and top level (not SPI re-enter, etc) */
 	if (MyProcPort != NULL && NOT_IN_PARALLEL_WORKER &&
 			(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY)
