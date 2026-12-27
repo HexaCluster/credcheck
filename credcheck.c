@@ -57,16 +57,16 @@
 /*
  * Compatibility with older PostgreSQL versions: pg_write_barrier() only
  * exists since PostgreSQL 14, and palloc_extended()/MemoryContextAllocExtended()
- * with MCXT_ALLOC_NO_OOM only since PostgreSQL 16. Without these fallbacks the
+ * with MCXT_ALLOC_NO_OOM too. Without these fallbacks the
  * library does not load (undefined symbol) or does not compile on PG 12/13.
  */
-#if PG_VERSION_NUM < 140000
-#define pg_write_barrier() pg_compiler_barrier()
-#endif
-#if PG_VERSION_NUM < 160000
+#if PG_VERSION_NUM < 140000 && !defined(MCXT_ALLOC_NO_OOM)
 #define MCXT_ALLOC_NO_OOM 0
 #define palloc_extended(size, flags) palloc(size)
 #define MemoryContextAllocExtended(cxt, size, flags) MemoryContextAlloc(cxt, size)
+#endif
+#ifndef pg_write_barrier
+#define pg_write_barrier() pg_compiler_barrier()
 #endif
 #include "common/sha2.h"
 #include "executor/spi.h"
