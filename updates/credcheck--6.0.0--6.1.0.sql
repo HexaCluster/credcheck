@@ -64,3 +64,12 @@ BEGIN
 	REVOKE ALL ON FUNCTION pg_password_history_timestamp(name, timestamp with time zone) FROM PUBLIC;
 END
 $upd$;
+
+----
+-- The members of pg_read_all_stats could not use the views: the privileges on
+-- the function of a view are those of the user of the view. The column
+-- password_hash of pg_password_history is NULL when the user is not a superuser.
+----
+GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
+GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
+GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;

@@ -41,6 +41,9 @@ CREATE VIEW pg_password_history AS
   SELECT * FROM pg_password_history();
 REVOKE ALL ON FUNCTION pg_password_history() FROM PUBLIC;
 REVOKE ALL ON pg_password_history FROM PUBLIC;
+-- The privileges on the function of a view are those of the user of the view.
+-- The column password_hash is NULL when the user is not a superuser.
+GRANT EXECUTE ON FUNCTION pg_password_history() TO pg_read_all_stats;
 GRANT SELECT ON pg_password_history TO pg_read_all_stats;
 
 ----
@@ -98,6 +101,7 @@ REVOKE ALL ON FUNCTION pg_banned_role_reset(name) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION pg_banned_role() FROM PUBLIC;
 REVOKE ALL ON pg_banned_role FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pg_banned_role() TO pg_read_all_stats;
 GRANT SELECT ON pg_banned_role TO pg_read_all_stats;
 ----
 -- Record an authentication failure reported from outside PostgreSQL, for
@@ -165,4 +169,5 @@ CREATE VIEW pg_lastlog AS
 
 REVOKE ALL ON FUNCTION credcheck_lastlog() FROM PUBLIC;
 REVOKE ALL ON pg_lastlog FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION credcheck_lastlog() TO pg_read_all_stats;
 GRANT SELECT ON pg_lastlog TO pg_read_all_stats;

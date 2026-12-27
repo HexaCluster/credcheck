@@ -154,7 +154,9 @@ than max_connections.
 New GUCs:
 credcheck.lastlog_query_size, credcheck.lastlog_track_query,
 
-A view `pg_lastlog` over `check_lastlog()` allows to look at the history.
+A view `pg_lastlog` over `credcheck_lastlog()` allows to look at the history. It
+is visible by the superusers and the members of `pg_read_all_stats`, who can
+also see the last query of all users when `credcheck.lastlog_track_query` is on.
 
 ```
 contrib_regression=# select * from pg_lastlog;
@@ -549,7 +551,7 @@ restrict new passwords from being chosen from this history:
 * If an account is restricted based on time elapsed, a new password cannot be chosen from passwords in the history that are newer than `password_reuse_interval` days. For example, if the password reuse interval is set to 365, a new password must not be among those previously chosen within the last year. 
 
 To be able to list the content of the history a view is provided in the database you have created
-the credcheck extension. The view is named `public.pg_password_history`. This view is visible by everyone.
+the credcheck extension. The view is named `public.pg_password_history`. This view is visible by the superusers and the members of `pg_read_all_stats` (`pg_monitor` included). The column `password_hash` is only shown to the superusers, it is NULL for the others: these hashes are much easier to break than the passwords stored in `pg_authid`.
 
 A superuser can also reset the content of the password history by calling a function named `public.pg_password_history_reset()`. If it is called without an argument, all the passwords history will be cleared. To only remove the records registered for a single user, just pass his name as parameter. This function returns the number of records removed from the history.
 

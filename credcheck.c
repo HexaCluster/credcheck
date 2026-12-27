@@ -5073,6 +5073,13 @@ pg_password_history_internal(FunctionCallInfo fcinfo)
 	MemoryContext oldcontext;
 	int32	_i;
 	pgphEntry  *entry;
+	/*
+	 * The hash is a single round of (HMAC-)SHA256 and the one of the current
+	 * password is in the history: it is much easier to break than the verifier
+	 * stored in pg_authid. Like pg_authid.rolpassword, only show it to the
+	 * superusers, the members of pg_read_all_stats get a NULL.
+	 */
+	bool		show_hash = superuser();
 
 	/* Safety check... */
 	if (!pgph || !pgph_hash)
@@ -5130,7 +5137,10 @@ pg_password_history_internal(FunctionCallInfo fcinfo)
 
 		values[i++] = CStringGetDatum(entry->key.rolename);
 		values[i++] = TimestampTzGetDatum(entry->password_date);
-		values[i++] = CStringGetTextDatum(entry->key.password_hash);
+		if (show_hash)
+			values[i++] = CStringGetTextDatum(entry->key.password_hash);
+		else
+			nulls[i++] = true;
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 	}

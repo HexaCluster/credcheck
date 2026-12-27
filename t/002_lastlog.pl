@@ -275,7 +275,6 @@ ok(ll_count("type = 'crash'") > $crashes_pre,
 #    not by an unprivileged role.
 # ---------------------------------------------------------------------------
 $node->safe_psql('postgres', 'CREATE ROLE ll_nopriv LOGIN');
-$node->safe_psql('postgres', 'GRANT EXECUTE ON FUNCTION credcheck_lastlog TO pg_read_all_stats');
 $node->safe_psql('postgres', 'CREATE ROLE ll_priv LOGIN IN ROLE pg_read_all_stats');
 
 my ($rc_no, $out_no, $err_no) = $node->psql(
