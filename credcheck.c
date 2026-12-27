@@ -58,6 +58,9 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/pg_list.h"
+#if PG_VERSION_NUM < 150000
+#include "postmaster/autovacuum.h"
+#endif
 #include "postmaster/postmaster.h"
 #include "postmaster/bgworker.h"
 #include "replication/walsender.h"
@@ -2595,14 +2598,26 @@ static Size
 lastlog_memsize(void)
 {
 	Size	size;
+	int		nbackends = MaxBackends;
 
 	if (!lastlog_enabled)
 		return 0;
 
+#if PG_VERSION_NUM < 150000
+	/*
+	 * Before PostgreSQL 15 the memory is requested from _PG_init(), when
+	 * MaxBackends is not computed yet. Use what InitializeMaxBackends() will
+	 * compute, or the request does not cover the per-backend arrays.
+	 */
+	if (nbackends == 0)
+		nbackends = MaxConnections + autovacuum_max_workers + 1 +
+			max_worker_processes + max_wal_senders;
+#endif
+
 	size = offsetof(LastlogShared, active);
-	size = add_size(size, mul_size(MaxBackends, sizeof(LastlogActive)));
+	size = add_size(size, mul_size(nbackends, sizeof(LastlogActive)));
 	/* one query buffer per backend */
-	size = add_size(size, mul_size(MaxBackends, (Size) lastlog_query_size));
+	size = add_size(size, mul_size(nbackends, (Size) lastlog_query_size));
 	return MAXALIGN(size);
 }
 
