@@ -5450,16 +5450,12 @@ credcheck_max_auth_failure(Port *port, int status)
 	if (status == STATUS_OK)
 		check_login_time(port);
 
-	/* get out if the user is whitelisted for auth failure */
-	if (is_in_whitelist(port->user_name, max_auth_whitelist))
-	{
-		if (prev_ClientAuthentication)
-			prev_ClientAuthentication(port, status);
-		return;
-	}
-
-	/* check for max auth failure */
-	if (fail_max > 0 && status != STATUS_EOF)
+	/*
+	 * check for max auth failure, unless the user is whitelisted for it. The
+	 * whitelist does not exempt the user from the lastlog history below.
+	 */
+	if (fail_max > 0 && status != STATUS_EOF &&
+		!is_in_whitelist(port->user_name, max_auth_whitelist))
 	{
 		Oid userOid =  get_role_oid(port->user_name, true);
 
