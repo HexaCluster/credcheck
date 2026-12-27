@@ -3510,6 +3510,18 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	{
 		Node *parsetree = pstmt->utilityStmt;
 
+		/*
+		 * The checks below modify CREATE ROLE and ALTER ROLE statements: a
+		 * VALID UNTIL option can be added and the role specification
+		 * rewritten. The statement can belong to a cached plan, as in a
+		 * PL/pgSQL function or a prepared statement, and must not be changed
+		 * with data that only lives for this execution. Work on a copy.
+		 */
+		if (IsA(parsetree, CreateRoleStmt) || IsA(parsetree, AlterRoleStmt))
+		{
+			pstmt = copyObject(pstmt);
+			parsetree = pstmt->utilityStmt;
+		}
 
 		/*
 		 * no check at all if the user is superuser

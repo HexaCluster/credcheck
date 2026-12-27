@@ -190,3 +190,20 @@ SET credcheck.password_min_length TO DEFAULT;
 SET credcheck.password_valid_min TO DEFAULT;
 SET credcheck.password_valid_until TO DEFAULT;
 SET credcheck.password_valid_max TO DEFAULT;
+-- A statement run from a cached plan must not be modified: the backend
+-- crashed at the second execution (issue #103).
+SET credcheck.password_valid_until = 30;
+CREATE USER cached_plan PASSWORD 'CachedPass1';
+CREATE FUNCTION change_cached_plan() RETURNS void LANGUAGE plpgsql AS
+$$ BEGIN ALTER USER cached_plan PASSWORD 'CachedPass2'; END $$;
+SELECT change_cached_plan();
+SELECT change_cached_plan();
+SELECT change_cached_plan();
+DO $$ BEGIN FOR i IN 1..3 LOOP
+  CREATE USER cached_plan2 PASSWORD 'CachedPass3';
+  DROP USER cached_plan2;
+END LOOP; END $$;
+SELECT rolname, rolvaliduntil between now() + '29 days'::interval and now() + '32 days'::interval AS valid_window FROM pg_roles WHERE rolname='cached_plan';
+DROP FUNCTION change_cached_plan();
+DROP USER cached_plan;
+SET credcheck.password_valid_until TO DEFAULT;
