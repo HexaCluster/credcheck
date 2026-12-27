@@ -32,6 +32,7 @@ SELECT 1;                                             -- error, must change firs
 ALTER USER issue90_other PASSWORD 'Iss90Bypass1!';    -- error, not its own role
 SELECT 1;                                             -- error, still forced
 ALTER USER issue90 CONNECTION LIMIT 3;                -- error, not a password change
+ALTER USER issue90 PASSWORD NULL;                     -- error, not a password change
 BEGIN;
 ALTER USER issue90 PASSWORD 'Iss90Rolled1!';
 ROLLBACK;

@@ -39,6 +39,8 @@ SELECT 1;                                             -- error, still forced
 ERROR:  you must change your password first.
 ALTER USER issue90 CONNECTION LIMIT 3;                -- error, not a password change
 ERROR:  you must change your password first.
+ALTER USER issue90 PASSWORD NULL;                     -- error, not a password change
+ERROR:  you must change your password first.
 BEGIN;
 ALTER USER issue90 PASSWORD 'Iss90Rolled1!';
 ROLLBACK;
