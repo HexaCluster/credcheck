@@ -4948,6 +4948,94 @@ skip_ws(char *p, char *end)
 }
 
 /*
+ * If p starts a comment return the position after it, otherwise NULL. A line
+ * comment ends before its newline. Block comments can be nested.
+ */
+static char *
+skip_comment(char *p, char *end)
+{
+	if (p + 1 >= end)
+		return NULL;
+
+	if (p[0] == '-' && p[1] == '-')
+	{
+		while (p < end && *p != '\n' && *p != '\r')
+			p++;
+		return p;
+	}
+
+	if (p[0] == '/' && p[1] == '*')
+	{
+		int			cdepth = 1;
+
+		p += 2;
+		while (p < end && cdepth > 0)
+		{
+			if (p + 1 < end && p[0] == '/' && p[1] == '*')
+			{
+				cdepth++;
+				p += 2;
+			}
+			else if (p + 1 < end && p[0] == '*' && p[1] == '/')
+			{
+				cdepth--;
+				p += 2;
+			}
+			else
+				p++;
+		}
+		return p;
+	}
+
+	return NULL;
+}
+
+/* Skip whitespace and comments. */
+static char *
+skip_ws_comments(char *p, char *end)
+{
+	char	   *next;
+
+	for (;;)
+	{
+		p = skip_ws(p, end);
+		if ((next = skip_comment(p, end)) == NULL)
+			return p;
+		p = next;
+	}
+}
+
+/*
+ * A string constant can be continued by another one when they are separated
+ * by whitespace with at least one newline, line comments are allowed in
+ * between. If such a segment follows p return the position of its first
+ * quote, otherwise NULL.
+ */
+static char *
+next_string_segment(char *p, char *end, int q)
+{
+	bool		newline = false;
+
+	while (p < end)
+	{
+		if (*p == '\n' || *p == '\r')
+			newline = true;
+		else if (p + 1 < end && p[0] == '-' && p[1] == '-')
+		{
+			p = skip_comment(p, end);
+			continue;
+		}
+		else if (!isspace((unsigned char) *p))
+			break;
+		p++;
+	}
+
+	if (newline && is_quote_run(p, end, q))
+		return p;
+	return NULL;
+}
+
+/*
  * If p starts a dollar quote ($tag$ or $$), return a pointer to the first
  * character of its body and set *taglen, otherwise return NULL. As in the
  * PostgreSQL lexer the tag cannot start with a digit.
@@ -5058,22 +5146,42 @@ lex_dollar(char *p, char *end, int q, bool mask, int depth)
 static char *
 mask_password_value(char *p, char *end, int q, int depth)
 {
-	char	   *lit = skip_ws(p, end);
+	char	   *lit = skip_ws_comments(p, end);
 	char	   *next;
+	bool		estr = false;
 
 	/* named argument: password => '...' / password := '...' */
 	if (end - lit >= 2 && ((lit[0] == '=' && lit[1] == '>') ||
 						   (lit[0] == ':' && lit[1] == '=')))
-		lit = skip_ws(lit + 2, end);
+		lit = skip_ws_comments(lit + 2, end);
 
 	if (lit < end && (*lit == 'E' || *lit == 'e') && is_quote_run(lit + 1, end, q))
-		return lex_string(lit + 1, end, q, true, true, depth);
-	if (is_quote_run(lit, end, q))
-		return lex_string(lit, end, q, false, true, depth);
-	if ((next = lex_dollar(lit, end, q, true, depth)) != NULL)
-		return next;
-	/* PASSWORD NULL / PASSWORD $1 / ...: nothing to mask */
-	return p;
+	{
+		/* E'...' escape string constant */
+		estr = true;
+		lit++;
+	}
+	else if (end - lit >= 2 && (lit[0] == 'U' || lit[0] == 'u') && lit[1] == '&'
+			 && is_quote_run(lit + 2, end, q))
+	{
+		/* U&'...' string constant with Unicode escapes */
+		lit += 2;
+	}
+	else if (!is_quote_run(lit, end, q))
+	{
+		if ((next = lex_dollar(lit, end, q, true, depth)) != NULL)
+			return next;
+		/* PASSWORD NULL / PASSWORD $1 / ...: nothing to mask */
+		return p;
+	}
+
+	/* mask the literal and the segments that continue it on other lines */
+	do
+	{
+		next = lex_string(lit, end, q, estr, true, depth);
+	} while ((lit = next_string_segment(next, end, q)) != NULL);
+
+	return next;
 }
 
 static void
@@ -5087,35 +5195,10 @@ mask_sql(char *p, char *end, int q, int depth)
 		unsigned char c = (unsigned char) *p;
 		char	   *next;
 
-		/* line comment */
-		if (c == '-' && p + 1 < end && p[1] == '-')
+		/* line or block comment */
+		if ((next = skip_comment(p, end)) != NULL)
 		{
-			while (p < end && *p != '\n')
-				p++;
-			continue;
-		}
-
-		/* block comment (PostgreSQL allows nesting) */
-		if (c == '/' && p + 1 < end && p[1] == '*')
-		{
-			int			cdepth = 1;
-
-			p += 2;
-			while (p < end && cdepth > 0)
-			{
-				if (p + 1 < end && p[0] == '/' && p[1] == '*')
-				{
-					cdepth++;
-					p += 2;
-				}
-				else if (p + 1 < end && p[0] == '*' && p[1] == '/')
-				{
-					cdepth--;
-					p += 2;
-				}
-				else
-					p++;
-			}
+			p = next;
 			continue;
 		}
 
