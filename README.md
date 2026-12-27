@@ -122,6 +122,10 @@ credcheck.whitelist = 'admin,supuser'
 ```
 will disable any credcheck policy for password change of users named `admin` or `supuser`.
 
+In all `credcheck.whitelist*` settings the names are read like SQL identifiers:
+they are converted to lower case unless they are double quoted. The role
+`"MyApp"` must be written `credcheck.whitelist = '"MyApp"'`.
+
 To only exempt some roles from the password expiration policy while still
 enforcing the other password checks (length, special characters, reuse, ...),
 use the `credcheck.whitelist_password_valid` GUC instead, see below.
@@ -621,7 +625,7 @@ The credcheck extension adds the "Authentication failure ban" feature in release
 
 All users authentication failures are registered in shared memory with the timestamps of when the user have been banned. The authentication failures history is saved into memory only, that mean that the history is lost at PostgreSQL restart. I have not seen the interest to restore the cache at startup
 
-The authentication failure cache size is set to 1024 records by default and can be adjusted using the `credcheck.auth_failure_cache_size` configuration directive. Change of this GUC require a PostgreSQL restart.
+The authentication failure cache size is set to 1024 records by default and can be adjusted using the `credcheck.auth_failure_cache_size` configuration directive. Change of this GUC require a PostgreSQL restart. When the cache is full, the entry of a role that is not banned is removed to record the failure of another role: the oldest one among those with the lowest number of failures. The banned roles are never removed from the cache; if it only contains banned roles the failures of the other roles are not recorded and a message is written to the log.
 
 Two settings allow to control the behavior of this feature:
 

@@ -128,4 +128,16 @@ SELECT pg_check_password('nocheck2', 'aaaaaaaa');
 DROP USER IF EXISTS nocheck1;
 DROP USER IF EXISTS nocheck2;
 
-
+-- The names of the whitelists follow the rules of the SQL identifiers (issue #119).
+SET credcheck.password_min_length TO 12;
+SET credcheck.whitelist TO 'wl_role, "WL_Quoted"';
+CREATE ROLE wl_role PASSWORD 'x';
+CREATE ROLE "WL_Quoted" PASSWORD 'x';
+CREATE ROLE "WL_ROLE" PASSWORD 'x';                    -- error, another role
+CREATE ROLE wl_quoted PASSWORD 'x';                    -- error, another role
+SET credcheck.whitelist TO 'WL_ROLE';
+ALTER ROLE wl_role PASSWORD 'y';
+RESET credcheck.whitelist;
+RESET credcheck.password_min_length;
+DROP ROLE wl_role;
+DROP ROLE "WL_Quoted";

@@ -24,6 +24,11 @@ SELECT credcheck_record_auth_failure('ban_test');   -- still 3
 -- Visible in the same shared ban view used by the in-backend path.
 SELECT failure_count, banned_date IS NOT NULL AS banned
   FROM pg_banned_role WHERE roleid='ban_test'::regrole;
+-- The date does not depend on the time zone of the session (issue #111).
+SET timezone = 'Asia/Kolkata';
+SELECT now() - banned_date < '1 minute' AS recent
+  FROM pg_banned_role WHERE roleid='ban_test'::regrole;
+RESET timezone;
 
 -- A whitelisted role is never rejected by the hook, so it is not reported as
 -- banned to the pooler either, even with a failure entry recorded.

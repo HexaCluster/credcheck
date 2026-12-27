@@ -1,0 +1,35 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1begin s1read s1write s1pwd s2read s2write s2commit s1commit s1hist s1pwd s1hist
+step s1begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1read: SELECT count(*) FROM ser_t;
+count
+-----
+    0
+(1 row)
+
+step s1write: INSERT INTO ser_t VALUES (10);
+step s1pwd: ALTER ROLE iso_ser PASSWORD 'Ser_Pass_0002';
+step s2read: SELECT count(*) FROM ser_t;
+count
+-----
+    0
+(1 row)
+
+step s2write: INSERT INTO ser_t VALUES (20);
+step s2commit: COMMIT;
+step s1commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s1hist: SELECT count(*) FROM pg_password_history WHERE rolename = 'iso_ser';
+count
+-----
+    1
+(1 row)
+
+step s1pwd: ALTER ROLE iso_ser PASSWORD 'Ser_Pass_0002';
+step s1hist: SELECT count(*) FROM pg_password_history WHERE rolename = 'iso_ser';
+count
+-----
+    2
+(1 row)
+

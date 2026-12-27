@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         pgversion: [18]
-        from_version: ['4.6.0', '5.0.0', '5.1.0']
+        from_version: ['0.2.0', '4.6.0', '5.0.0', '5.1.0', '6.0.0']
 
     env:
       PGVERSION: ${{ matrix.pgversion }}
@@ -119,6 +119,12 @@ jobs:
       env:
         STATE_QUERY: |
           SELECT 'function', p.oid::regprocedure::text, coalesce(p.proacl::text, '')
+          FROM pg_depend d
+          JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'credcheck'
+          JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass AND d.deptype = 'e'
+          UNION ALL
+          SELECT 'function result', p.oid::regprocedure::text, pg_get_function_result(p.oid)
           FROM pg_depend d
           JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'credcheck'
           JOIN pg_proc p ON p.oid = d.objid

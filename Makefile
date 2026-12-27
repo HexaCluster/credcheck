@@ -31,7 +31,7 @@ PGXS := $(shell $(PG_CONFIG) --pgxs)
 # so run the isolation test only where the tool exists.
 PG_ISOLATION_REGRESS := $(dir $(PGXS))../../src/test/isolation/pg_isolation_regress
 ifeq ($(shell test -x "$(PG_ISOLATION_REGRESS)" && echo yes),yes)
-ISOLATION = history_concurrent
+ISOLATION = history_concurrent history_serializable
 ISOLATION_OPTS = --inputdir=test --load-extension=credcheck
 endif
 
