@@ -5,6 +5,15 @@ CREATE USER aaa PASSWORD 'DummY';
 -- verify that credcheck_internal.force_change_password is present after user creation
 SELECT 1 FROM pg_catalog.pg_db_role_setting WHERE setrole='aaa'::regrole AND 'credcheck_internal.force_change_password=true'=ANY(setconfig);
 DROP USER aaa;
+-- same thing when the user is created from a DO block or a function
+DO $$ BEGIN CREATE USER aaa_do PASSWORD 'DummY'; END $$;
+CREATE FUNCTION create_aaa_func() RETURNS void LANGUAGE plpgsql AS
+$$ BEGIN CREATE USER aaa_func PASSWORD 'DummY'; END $$;
+SELECT create_aaa_func();
+SELECT setrole::regrole FROM pg_catalog.pg_db_role_setting WHERE 'credcheck_internal.force_change_password=true'=ANY(setconfig) ORDER BY 1;
+DROP FUNCTION create_aaa_func();
+DROP USER aaa_do;
+DROP USER aaa_func;
 
 -- Enforcement when a forced role actually logs in.
 -- Create a forced role and reconnect as it so that
