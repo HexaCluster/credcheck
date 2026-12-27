@@ -25,6 +25,24 @@ ALTER ROLE alice PASSWORD 'Zq3xK';
 -- Ordinary data mentioning "password", and a comment containing the word
 SELECT 'my password is hunter2' AS note;
 /* set the password here */ CREATE ROLE carol LOGIN PASSWORD 'Comm3ntPwd!';
+-- A comment between the PASSWORD keyword and its value.
+ALTER ROLE carol PASSWORD /* new one */ 'Bl0ckC0mmentPwd!';
+-- psql removes line comments before version 15, keep them in a DO block.
+DO $$ BEGIN
+  ALTER ROLE carol PASSWORD -- new one
+    'L1neC0mment' -- first part
+    'Pwd!';
+END $$;
+-- String constant with Unicode escapes.
+ALTER ROLE carol PASSWORD U&'Un1c\0064dePwd!';
+-- String constant continued on the following lines.
+ALTER ROLE carol PASSWORD 'C0ntinued'
+  'Pwd!';
+ALTER ROLE carol PASSWORD E'C0nt\\x69nued'
+  'EscPwd!' VALID UNTIL 'infinity';
+-- Rejected password (too short) written the same ways.
+ALTER ROLE carol PASSWORD /* new one */ U&'Zq\0033'
+  'xK';
 
 -- Issue #88: dollar-quoted password value.
 CREATE ROLE erin LOGIN PASSWORD $mask_me$D0llarPwd!x$mask_me$;
