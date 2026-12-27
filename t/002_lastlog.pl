@@ -34,6 +34,7 @@ credcheck.lastlog = on
 credcheck.lastlog_max = 128
 credcheck.lastlog_track_query = on
 credcheck.lastlog_flush_interval = 1
+credcheck.whitelist_auth_failure = 'llwhite'
 # keep the username/password policy out of the way of role creation
 credcheck.password_min_length = 1
 credcheck.password_min_lower = 0
@@ -83,6 +84,21 @@ is( $node->safe_psql(
 	) >= 1 ? 1 : 0,
 	1,
 	'a finished user session is recorded as disconnected');
+
+# ---------------------------------------------------------------------------
+# 2b. A role listed in credcheck.whitelist_auth_failure is only exempted
+#     from the ban, its sessions are recorded like the others.
+# ---------------------------------------------------------------------------
+$node->safe_psql('postgres', 'CREATE ROLE llwhite LOGIN');
+$node->safe_psql('postgres', 'SELECT 1',
+	extra_params => [ '--username', 'llwhite' ]);
+$node->poll_query_until('postgres',
+	"SELECT count(*) > 0 FROM pg_lastlog "
+  . "WHERE type = 'user' AND username = 'llwhite' AND state = 'disconnected'",
+	't')
+  or die "timed out waiting for the llwhite session to be recorded";
+ok(ll_count("type = 'user' AND username = 'llwhite'") >= 1,
+	'the session of a role in whitelist_auth_failure is recorded');
 
 # ---------------------------------------------------------------------------
 # 3. The last executed query is captured (lastlog_track_query = on).
