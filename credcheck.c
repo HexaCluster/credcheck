@@ -3421,6 +3421,12 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 	MemoryContext	oldcontext;
 	MemoryContext	row_ctx;
 	int				i;
+	/*
+	* The last query of a session can contain any data the application sent,
+	* not only passwords. Like pg_password_history.password_hash, show it only
+	* to the superusers; the members of pg_read_all_stats get a NULL.
+	*/
+	bool show_query = superuser();
 
 	if (!lastlog_enabled || lastlog == NULL || ll_hdr == NULL)
 		ereport(ERROR,
@@ -3474,7 +3480,7 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 						TimestampTzGetDatum(GetCurrentTimestamp()),
 						TimestampTzGetDatum(a->login_time));
 		values[8] = CStringGetTextDatum("still connected");
-		if (lastlog_track_query && a->last_query && a->last_query[0] != '\0')
+		if (show_query && lastlog_track_query && a->last_query && a->last_query[0] != '\0')
 			values[9] = ll_text_datum(a->last_query);
 		else
 			nulls[9] = true;
@@ -3550,7 +3556,7 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 				values[8] = CStringGetTextDatum(
 					e->type == LL_USER ? "disconnected" : tname);
 
-				if (e->type == LL_USER && lastlog_track_query
+				if (show_query && e->type == LL_USER && lastlog_track_query
 					&& e->last_query[0] != '\0')
 					values[9] = ll_text_datum(e->last_query);
 				else
