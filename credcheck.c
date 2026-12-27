@@ -3649,7 +3649,11 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					}
 				}
 
-				if (dpassword == NULL && force_change_password)
+				/*
+				 * PASSWORD NULL removes the password, this is not the
+				 * password change that is expected.
+				 */
+				if ((dpassword == NULL || dpassword->arg == NULL) && force_change_password)
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("you must change your password first."))));
