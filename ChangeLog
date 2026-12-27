@@ -1,3 +1,175 @@
+2026-12-27 - Version 6.1.0
+
+This release gathers the features and fixes added since 6.0 and includes
+several security fixes. All users are advised to upgrade, especially those
+using the password reuse policy or the optional login event trigger.
+
+After installing the new package, run "ALTER EXTENSION credcheck UPDATE;" in
+every database. pg_banned_role is recreated, so re-grant any non-default
+privilege on it. If you use the optional "warning before password expire"
+login event trigger, also run the ALTER FUNCTION shown below. On a
+primary/standby setup, upgrade the standbys before the primary.
+
+Security fixes:
+
+  - Do not let an unprivileged user discover the password of another role.
+    With the password reuse policy enabled, the reuse check ran before
+    PostgreSQL verified the privileges: "ALTER ROLE other PASSWORD 'guess'"
+    returned a reuse error when the password (the current one included) was in
+    the role's history, and "permission denied" otherwise. Any login role
+    could guess passwords without limit, uncounted by
+    credcheck.max_auth_failure. Before PostgreSQL 14 the same was possible
+    with CREATE ROLE. The reuse policy is now checked only after the statement
+    is accepted.
+
+  - Block the function-call sub-protocol (fastpath, libpq PQfn()) when a
+    password change is forced: a role could otherwise execute functions, for
+    example query_to_xml(), and read data without changing its password,
+    because that message bypasses the ProcessUtility and ExecutorStart hooks.
+
+  - Set the search_path of the SECURITY DEFINER functions. warning_valid_until()
+    from event_trigger.sql and the documentation runs as superuser at each
+    connection (PostgreSQL 17+); without a fixed search_path, a user able to
+    create a function in any schema could run arbitrary code as superuser. The
+    pgbouncer_auth() example is hardened too. The event trigger is not created
+    by the extension, so existing installations MUST run, in each database
+    where it was installed:
+        ALTER FUNCTION warning_valid_until() SET search_path = pg_catalog, pg_temp;
+
+  - Mask passwords left in clear text in the server log despite
+    credcheck.no_password_logging: with standard_conforming_strings off, in the
+    CONTEXT line of an error raised inside PL/pgSQL, and in the sslpassword FDW
+    option. Thanks to Avinash Vallarapu for the reports.
+
+  - pg_read_all_stats can now use the pg_password_history, pg_banned_role and
+    pg_lastlog views (they were granted but unusable). The password_hash
+    column and the pg_lastlog query column are NULL for non-superusers, as
+    they can contain sensitive data. Thanks to Ivan Sergeenko for the report.
+
+  - Bound the number of entries read from a legacy password history dump, so a
+    corrupted or hostile dump can no longer request a huge allocation.
+
+New features:
+
+  - Add login time restrictions: deny logins on some days of the week or
+    during some hours of the day. New GUCs credcheck.login_denied_days,
+    credcheck.login_denied_hours and credcheck.whitelist_login_time.
+    Replication connections are never refused.
+
+  - Add the credcheck.whitelist_password_valid GUC to exempt some roles from
+    the VALID UNTIL policy (password_valid_until, password_valid_min and
+    password_valid_max) while still enforcing the other password checks.
+
+  - Make the password history transactional. CREATE/ALTER/RENAME/DROP ROLE now
+    change the history only when the transaction commits; a rollback or a
+    ROLLBACK TO SAVEPOINT leaves no trace, and a transaction sees its own
+    pending changes. A transaction that changed the history cannot be prepared
+    with PREPARE TRANSACTION.
+
+  - Record utility statements in pg_lastlog, keeping only the statement being
+    executed in a multi-statement string. Thanks to Ivan Sergeenko for the
+    report.
+
+Bug fixes:
+
+  - Do not access the catalogs in an aborted transaction block: a ROLLBACK or
+    COMMIT after a failed statement could crash an assertion-enabled server.
+    Thanks to Avinash Vallarapu for the patch.
+
+  - Do not let credcheck.no_password_logging change the password that gets
+    stored: the log hook no longer masks the query text in place, which could
+    make the role end up with a password made of dots. Thanks to Avinash
+    Vallarapu for the patch.
+
+  - Mask the password when it is written after a comment, as a U&'...' string,
+    or continued over several lines. Thanks to Avinash Vallarapu for the patch.
+    Also mask passwords inside dollar quotes, DO blocks and pg_check_password()
+    calls.
+
+  - Do not modify a CREATE ROLE or ALTER ROLE statement that belongs to a
+    cached plan (PL/pgSQL function, prepared statement): the backend could
+    crash at the next execution. Thanks to Avinash Vallarapu for the patch.
+
+  - Forced password change (credcheck.password_change_first_login):
+      * lift it only when the session's own password is really changed, in the
+        transaction that commits the change, not on an ALTER ROLE of another
+        role nor on a rolled-back change.
+      * compare with the authenticated role, so SET ROLE cannot be used to
+        change a group role's password instead. Thanks to Avinash Vallarapu
+        for the patch.
+      * do not accept ALTER ROLE ... PASSWORD NULL as the change. Thanks to
+        Avinash Vallarapu for the patch.
+      * apply it to roles created from a function or a DO block. Thanks to
+        Avinash Vallarapu for the patch.
+      * lift it in the pre-commit phase so a rollback keeps it armed. Thanks
+        to Avinash Vallarapu for the patch.
+
+  - Remove the GUC_LIST_INPUT flag of credcheck.password_valid_max: it is an
+    integer, not a list. Thanks to Avinash Vallarapu for the patch.
+
+  - Record the logins of the roles listed in credcheck.whitelist_auth_failure
+    in pg_lastlog like the others. Thanks to Avinash Vallarapu for the patch.
+
+  - Request the right amount of shared memory for lastlog before PostgreSQL 15,
+    where MaxBackends is not set yet in _PG_init(). Thanks to Avinash Vallarapu
+    for the patch.
+
+  - Fix pg_upgrade failure when credcheck is loaded. Thanks to Dmitry Vasiliev
+    for the patch.
+
+  - Only reject a password change when credcheck.disallow_change_password is
+    on, not every ALTER ROLE. Thanks to Ivan Sergeenko for the report.
+
+  - Count characters instead of bytes in the username and password rules, so a
+    multibyte character counts as one. Thanks to Ivan Sergeenko for the report.
+
+  - From PostgreSQL 14 the password history is salted so the reuse policy keeps
+    applying after ALTER ROLE ... RENAME.
+
+  - Apply the password history changes only once the role statement has
+    succeeded, so a statement rejected by PostgreSQL no longer alters the
+    history, and keep the history in sync with the role regardless of the
+    session GUCs. Thanks to Ivan Sergeenko for the report.
+
+  - Keep banning roles when the authentication failure cache is full; the
+    oldest entry with the fewest failures is evicted, banned entries are kept
+    (issue #113). Enforce credcheck.auth_failure_cache_size, and make
+    credcheck_is_banned() and credcheck_record_auth_failure() follow the same
+    rules and privileges as the authentication hook.
+
+  - Do not change the password history during crash recovery: the replay of
+    the rename and timestamp WAL records rewrote entries added after them.
+    Upgrade the standbys before the primary.
+
+  - Do not save in the history a password change whose transaction fails at
+    commit, for example on a serialization failure.
+
+  - Fix the timestamp types of the SQL objects: pg_banned_role.banned_date,
+    and pg_password_history in databases created in version 0.2.0 or older,
+    were declared without time zone and shown in UTC. Also fix pg_banned_role
+    being readable by any role and complete the 5.1.0 to 6.0.0 update script.
+    Thanks to Dmitry Vasiliev for the patches, and to Ivan Sergeenko for the
+    report.
+
+  - Compare the whitelist role names as SQL identifiers instead of case
+    insensitively: credcheck.whitelist = 'alice' no longer exempts the distinct
+    role "ALICE". Roles with upper-case letters must now be quoted in the
+    whitelists, e.g. credcheck.whitelist = '"MyApp"'.
+
+  - Release the memory mapping of the password history and lastlog files when
+    the server restarts after a backend crash, instead of leaking it at each
+    crash.
+
+  - Report only the SQLSTATE (42501) for permission errors, whose wording
+    depends on the PostgreSQL version.
+
+Portability:
+
+  - Fix build and regression tests on PostgreSQL 12 to 19, including
+    guc_malloc() not being exported before PostgreSQL 16. Thanks to Christoph
+    Berg for the report. Do not expect a superuser named postgres in the
+    regression tests. Thanks to Avinash Vallarapu for the patch.
+
 2026-10-14 - Version 6.0
 
 This major release adds some new features and fix issues reported by users
