@@ -130,6 +130,9 @@ To only exempt some roles from the password expiration policy while still
 enforcing the other password checks (length, special characters, reuse, ...),
 use the `credcheck.whitelist_password_valid` GUC instead, see below.
 
+The policy also applies to the statements executed by the background workers
+that run the SQL of a user, for example with `pg_cron` or `pg_dbms_job`.
+
 To disable password policy checks for changes done by a superuser, enable GUC `credcheck.superuser_nocheck`.
 
 ### [Last login information](#last-login-information)
@@ -148,8 +151,10 @@ SIGTERM; an unclean previous shutdown is detected at startup and recorded as
 a crash record. Live sessions are kept in anonymous shared memory and finalized
 into the ring at backend exit.
 
-Number of records kept in the lastlog history ring is 1024, it should be upper
-than max_connections.
+Number of records kept in the lastlog history ring is 1024 by default, it can be
+changed with `credcheck.lastlog_max` and should be upper than max_connections.
+The records are kept when `credcheck.lastlog_max` or `credcheck.lastlog_query_size`
+is changed; if the new size is too small the oldest ones are removed.
 
 New GUCs:
 credcheck.lastlog_query_size, credcheck.lastlog_track_query,
@@ -261,13 +266,14 @@ failregex = login failed: .*"?<F-USER>[^"@ ]+</F-USER>"?@<HOST>
             password authentication failed for user "?<F-USER>[^"]+</F-USER>"?
 ```
 
-Action — report each failure to credcheck (injection-safe via psql `:'u'`):
+Action — report each failure to credcheck. The query must be sent on the standard
+input of psql: variables like `:'u'` are not replaced with the option `-c`.
 ```
 # /etc/fail2ban/action.d/credcheck-report.conf
 [Definition]
-actionban = psql "host=PGHOST port=5432 user=f2b_reporter dbname=postgres" \
-              -X -q -v ON_ERROR_STOP=1 \
-              -c "SELECT credcheck_record_auth_failure(:'u')" -v u="<F-USER>"
+actionban = echo "SELECT credcheck_record_auth_failure(:'u')" | \
+              psql "host=PGHOST port=5432 user=f2b_reporter dbname=postgres" \
+              -X -q -v ON_ERROR_STOP=1 -v u="<F-USER>"
 actionunban =
 ```
 
@@ -534,7 +540,7 @@ applied to the history, and written to the WAL, when the transaction commits:
 The functions `pg_password_history_reset()` and `pg_password_history_timestamp()`
 are not transactional, they change the history immediately.
 
-The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart, the entries of the history are kept; if the new size is lower than the number of entries the oldest ones are removed. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
+The password history size is set to 65535 records by default and can be adjusted using the `credcheck.history_max_size` configuration directive. Change of this GUC require a PostgreSQL restart, the entries of the history are kept; if the new size is lower than the number of entries the oldest ones are removed. When the history is full, the oldest password of the role that has the most entries is removed to save a new one and a message is written to the log. One record in the history takes 144 bytes, so the default is to allocate around 10 MB of additional shared memory for the password history.
 
 Two settings allow to control the behavior of this feature:
 
@@ -879,7 +885,7 @@ are not affected, and the following are masked:
 
 - the value of a `PASSWORD` clause written as a string literal (`'...'`,
   `E'...'`) or a dollar-quoted string (`$tag$...$tag$`), which also covers
-  FDW options such as `OPTIONS (password '...')`. The erroneous form
+  FDW options such as `OPTIONS (password '...')` or `sslpassword`. The erroneous form
   `PASSWORD = '...'`, rejected by PostgreSQL but logged, is masked too;
 - the same clauses inside the body of a `DO` block, a routine body or any other
   string literal or dollar-quoted string that contains the word `password`;

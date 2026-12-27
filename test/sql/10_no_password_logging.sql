@@ -61,6 +61,7 @@ DO E'BEGIN ALTER ROLE erin PASSWORD \x27Estr2Pwd!\x27; END';
 CREATE FOREIGN DATA WRAPPER mask_fdw;
 CREATE SERVER mask_srv FOREIGN DATA WRAPPER mask_fdw;
 CREATE USER MAPPING FOR erin SERVER mask_srv OPTIONS ("password" 'Qu0tedPwd!');
+ALTER USER MAPPING FOR erin SERVER mask_srv OPTIONS (ADD sslpassword 'SslPwd!');
 DROP FOREIGN DATA WRAPPER mask_fdw CASCADE;
 -- An escape string mentioning "password" is left alone.
 SELECT E'the password is\tnot here' AS note;

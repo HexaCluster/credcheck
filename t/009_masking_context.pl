@@ -60,6 +60,8 @@ my %context = (
 	  q{DO $$ BEGIN CREATE ROLE masked PASSWORD $a$C0ntextPwd$a$; END $$;},
 	'escape string' =>
 	  q{DO $$ BEGIN EXECUTE $a$DO E'BEGIN CREATE ROLE masked PASSWORD \'C0ntextPwd\'; END'$a$; END $$;},
+	'comment before the value' =>
+	  q{DO $$ BEGIN CREATE ROLE masked PASSWORD /* new */ 'C0ntextPwd'; END $$;},
 	'pg_check_password' =>
 	  q{SET credcheck.password_min_length = 20; DO $$ BEGIN PERFORM pg_check_password('masked', 'C0ntextPwd'); END $$;},
 );
