@@ -47,6 +47,27 @@ DROP USER issue90;
 DROP USER issue90_other;
 
 --
+-- Issue #105: a forced password change must not be lifted by changing the
+-- password of a group role after SET ROLE.
+--
+SELECT current_user AS issue105_admin \gset
+SET credcheck.password_change_first_login = true;
+CREATE USER issue105 PASSWORD 'Iss105PassWORD!';
+RESET credcheck.password_change_first_login;
+CREATE ROLE issue105_group;
+GRANT issue105_group TO issue105;
+\c - issue105
+SET ROLE issue105_group;
+ALTER ROLE issue105_group PASSWORD 'Iss105Group1!';     -- error, not the login role
+RESET ROLE;
+SELECT 1;                                             -- error, still forced
+ALTER USER issue105 PASSWORD 'Iss105Changed1!';        -- the real change
+SELECT 1 AS after_password_change;
+\c - :issue105_admin
+DROP USER issue105;
+DROP ROLE issue105_group;
+
+--
 -- Issue #93: the password history must not be dropped by a DROP ROLE that
 -- fails, and must not be written by a CREATE/ALTER ROLE that fails.
 --

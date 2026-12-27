@@ -3584,14 +3584,16 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			/*
 			 * The only ALTER ROLE allowed while a password change is forced
 			 * is a password change of the session's own role: changing the
-			 * password of another role must not lift the restriction.
+			 * password of another role must not lift the restriction. The
+			 * role to compare with is the one that logged in, not the
+			 * current role that SET ROLE can change.
 			 */
 			if (nodeTag(parsetree) == T_AlterRoleStmt && force_change_password)
 			{
 				AlterRoleStmt *astmt = (AlterRoleStmt *) parsetree;
 
 				if (!alter_role_has_password(astmt)
-					|| get_rolespec_oid(astmt->role, true) != GetUserId())
+					|| get_rolespec_oid(astmt->role, true) != GetAuthenticatedUserId())
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("you must change your password first."))));
