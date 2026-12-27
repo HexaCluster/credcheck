@@ -1487,7 +1487,7 @@ password_guc(void)
 				gettext_noop("force use of VALID UNTIL clause in CREATE ROLE statement"
 					" with a maximum number of days"),
 				NULL, &password_valid_max, 0, 0, INT_MAX,
-				PGC_SUSET, 1, NULL, NULL, NULL);
+				PGC_SUSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("credcheck.password_valid_warning",
 				gettext_noop("throw a warning N days before the password expires"),
