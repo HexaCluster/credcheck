@@ -4021,7 +4021,12 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 								 GUC_ACTION_SET, true, 0, false);
 	}
 
-	if (MyProcPort != NULL && context == PROCESS_UTILITY_TOPLEVEL && NOT_IN_PARALLEL_WORKER)
+	/*
+	 * Same contexts as the checks above: a role created from a DO block or a
+	 * function must change its password at first login too.
+	 */
+	if (MyProcPort != NULL && NOT_IN_PARALLEL_WORKER &&
+		(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY))
 	{
 		if (load_roleid[0] != '\0')
 			roleid = get_role_oid(load_roleid, true);
