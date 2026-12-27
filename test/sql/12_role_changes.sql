@@ -1,5 +1,8 @@
 LOAD 'credcheck';
 
+-- The superuser running the tests is not necessarily named postgres.
+SELECT current_user AS superuser \gset
+
 SET credcheck.password_min_length = 8;
 
 --
@@ -35,7 +38,7 @@ ROLLBACK;
 SELECT 1;                                             -- error, change rolled back
 ALTER USER issue90 PASSWORD 'Iss90Changed1!';         -- the real change
 SELECT 1 AS after_password_change;
-\c - postgres
+\c - :superuser
 SELECT count(*) FROM pg_catalog.pg_db_role_setting
   WHERE setrole = 'issue90'::regrole
     AND 'credcheck_internal.force_change_password=true' = ANY(setconfig);
@@ -64,7 +67,7 @@ DO $$ BEGIN CREATE USER issue93_victim PASSWORD 'Iss93Poison1!';
 EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'CREATE USER: %', SQLSTATE; END $$;
 DO $$ BEGIN ALTER USER issue93_victim PASSWORD 'Iss93Poison2!';
 EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'ALTER USER: %', SQLSTATE; END $$;
-\c - postgres
+\c - :superuser
 SELECT rolename, count(*) FROM pg_password_history
   WHERE rolename LIKE 'issue93%' GROUP BY rolename ORDER BY rolename;
 -- a failing DROP ROLE in a superuser session keeps the history too

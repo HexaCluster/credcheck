@@ -1,4 +1,6 @@
 LOAD 'credcheck';
+-- The superuser running the tests is not necessarily named postgres.
+SELECT current_user AS superuser \gset
 SET credcheck.password_min_length = 8;
 --
 -- Issue #89: credcheck.disallow_change_password must only block a password
@@ -49,7 +51,7 @@ SELECT 1 AS after_password_change;
                      1
 (1 row)
 
-\c - postgres
+\c - :superuser
 SELECT count(*) FROM pg_catalog.pg_db_role_setting
   WHERE setrole = 'issue90'::regrole
     AND 'credcheck_internal.force_change_password=true' = ANY(setconfig);
@@ -92,7 +94,7 @@ NOTICE:  CREATE USER: 42501
 DO $$ BEGIN ALTER USER issue93_victim PASSWORD 'Iss93Poison2!';
 EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'ALTER USER: %', SQLSTATE; END $$;
 NOTICE:  ALTER USER: 42501
-\c - postgres
+\c - :superuser
 SELECT rolename, count(*) FROM pg_password_history
   WHERE rolename LIKE 'issue93%' GROUP BY rolename ORDER BY rolename;
     rolename    | count 

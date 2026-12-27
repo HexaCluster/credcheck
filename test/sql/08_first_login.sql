@@ -1,5 +1,8 @@
 LOAD 'credcheck';
 
+-- The superuser running the tests is not necessarily named postgres.
+SELECT current_user AS superuser \gset
+
 SET credcheck.password_change_first_login = true;
 CREATE USER aaa PASSWORD 'DummY';
 -- verify that credcheck_internal.force_change_password is present after user creation
@@ -40,5 +43,5 @@ ALTER USER forced_login PASSWORD 'BrandNew3passWORD!';
 SELECT 1 AS after_password_change;
 
 -- Reconnect as the superuser to clean up.
-\c - postgres
+\c - :superuser
 DROP USER forced_login;
