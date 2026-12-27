@@ -497,6 +497,7 @@ static void lastlog_append_marker(LastlogType type);
 static void lastlog_record_login(Port *port);
 static void lastlog_finalize_session(int code, Datum arg);
 static void lastlog_track_last_query(const char *query_string, int location, int len);
+static bool query_has_password(const char *s);
 static void mask_passwords(char *s);
 /* nesting level of utility statements being executed (lastlog tracking) */
 static int ll_utility_depth = 0;
@@ -3496,6 +3497,15 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	elog(DEBUG1, "Start cc_ProcessUtility()");
 
 	/*
+	 * The statement is parsed at this point, its text can be masked in place
+	 * so that the modules keeping it, pg_stat_statements for example, do not
+	 * get the password. The log hook cannot do it, see fix_log().
+	 */
+	if (no_password_logging && context == PROCESS_UTILITY_TOPLEVEL &&
+		query_has_password(queryString))
+		mask_passwords((char *) queryString);
+
+	/*
 	 * Remember the last executed statement for the lastlog view: utility
 	 * statements do not go through ExecutorStart (issue #87).
 	 */
@@ -4920,7 +4930,7 @@ query_has_password(const char *s)
  * with q quotes and an embedded quote is 2q quotes.
  *
  * Masking overwrites the characters of the secret with '.', in place: the
- * length of the text never changes, which fix_log() relies on.
+ * length of the text never changes.
  */
 #define MASK_MAX_DEPTH 4
 
@@ -5265,13 +5275,37 @@ fix_log(ErrorData *edata)
 		/*
 		 * The "STATEMENT: ..." line attached to an error is printed by
 		 * send_message_to_server_log() straight from debug_query_string, not
-		 * from edata, so mask it there too. The cast is safe: masking is
-		 * length-preserving and the backend resets this buffer to the next
-		 * statement's text on the following command.
+		 * from edata, so it must be masked too. The query text itself cannot
+		 * be modified: a message can be logged before the statement is parsed
+		 * (the DEBUG2 "parse" message of the extended query protocol, the
+		 * DEBUG5 transaction state messages) and the password would then be
+		 * stored as dots. Make debug_query_string point to a masked copy
+		 * instead. The copy lives in MessageContext, the backend clears
+		 * debug_query_string before that context is reset. When the copy
+		 * cannot be allocated the statement is not printed at all.
 		 */
 		if (debug_query_string != NULL &&
 			query_has_password(debug_query_string))
-			mask_passwords((char *) debug_query_string);
+		{
+			char	   *masked = NULL;
+
+			if (MessageContext != NULL && CritSectionCount == 0)
+				masked = MemoryContextAllocExtended(MessageContext,
+													strlen(debug_query_string) + 1,
+													MCXT_ALLOC_NO_OOM);
+			if (masked == NULL)
+				edata->hide_stmt = true;
+			else
+			{
+				strcpy(masked, debug_query_string);
+				mask_passwords(masked);
+				/* nothing to hide, or the text is already a masked copy */
+				if (strcmp(masked, debug_query_string) == 0)
+					pfree(masked);
+				else
+					debug_query_string = masked;
+			}
+		}
 	}
 
 	/* Continue chain to previous hook */
