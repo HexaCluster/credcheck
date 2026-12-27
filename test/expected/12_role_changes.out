@@ -39,8 +39,17 @@ ALTER USER issue90 CONNECTION LIMIT 3;                -- error, not a password c
 ERROR:  you must change your password first.
 BEGIN;
 ALTER USER issue90 PASSWORD 'Iss90Rolled1!';
+SELECT 1;                                             -- error, change not committed
+ERROR:  you must change your password first.
 ROLLBACK;
 SELECT 1;                                             -- error, change rolled back
+ERROR:  you must change your password first.
+BEGIN;
+SAVEPOINT s1;
+ALTER USER issue90 PASSWORD 'Iss90Rolled2!';
+ROLLBACK TO s1;
+COMMIT;
+SELECT 1;                                             -- error, rolled back to the savepoint
 ERROR:  you must change your password first.
 ALTER USER issue90 PASSWORD 'Iss90Changed1!';         -- the real change
 SELECT 1 AS after_password_change;
