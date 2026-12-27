@@ -23,7 +23,7 @@ $node->safe_psql('postgres', 'CREATE EXTENSION credcheck');
 # Encoding
 # ---------------------------------------------------------------------------
 $node->safe_psql('postgres',
-	"CREATE DATABASE lat ENCODING 'LATIN1' LOCALE 'C' TEMPLATE template0");
+	"CREATE DATABASE lat ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
 $node->safe_psql('postgres', 'CREATE USER lluser');
 {
 	local $ENV{PGCLIENTENCODING} = 'LATIN1';
