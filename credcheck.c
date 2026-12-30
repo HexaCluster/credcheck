@@ -888,11 +888,14 @@ password_check(const char *username, const char *password)
 }
 
 /*
- * Split a comma separated list for the GUC check hooks. On success the caller
- * must release *rawstring, the elements point into it, and *elemlist.
+ * Split a comma separated list of identifiers. On success the caller must
+ * release *rawstring, the elements point into it, and *elemlist. On a syntax
+ * error, report it as a GUC check error when 'guc_check' is set (the value
+ * comes from a GUC), as a regular ERROR otherwise (is_in_whitelist() is
+ * called at runtime).
  */
 static bool
-split_guc_list(const char *value, char **rawstring, List **elemlist)
+split_guc_list(const char *value, bool guc_check, char **rawstring, List **elemlist)
 {
 	/* Need a modifiable copy of string */
 	*rawstring = pstrdup(value);
@@ -900,7 +903,12 @@ split_guc_list(const char *value, char **rawstring, List **elemlist)
 		return true;
 
 	/* syntax error in list */
-	GUC_check_errdetail("List syntax is invalid.");
+	if (guc_check)
+		GUC_check_errdetail("List syntax is invalid.");
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("username list is invalid: %s", value)));
 	pfree(*rawstring);
 	list_free(*elemlist);
 	return false;
@@ -913,7 +921,7 @@ check_whitelist(char **newval, void **extra, GucSource source)
 	char	*rawstring;
 	List	*elemlist;
 
-	if (!split_guc_list(*newval, &rawstring, &elemlist))
+	if (!split_guc_list(*newval, true, &rawstring, &elemlist))
 		return false;
 
 	pfree(rawstring);
@@ -937,13 +945,9 @@ is_in_whitelist(const char *username, const char *whitelist)
 	if (whitelist[0] == '\0')
 		return false;
 
-	/* Need a modifiable copy of string */
-	rawstring = pstrdup(whitelist);
 	/* Parse string into list of identifiers */
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("username list is invalid: %s", whitelist)));
+	if (!split_guc_list(whitelist, false, &rawstring, &elemlist))
+		return false;
 
 	/*
 	 * SplitIdentifierString() has converted the names to lower case unless
@@ -1001,7 +1005,7 @@ check_login_denied_hours(char **newval, void **extra, GucSource source)
 	int			i = 0;
 	bool		valid = true;
 
-	if (!split_guc_list(*newval, &rawstring, &elemlist))
+	if (!split_guc_list(*newval, true, &rawstring, &elemlist))
 		return false;
 
 	if (list_length(elemlist) > LT_MAX_RANGES)
@@ -1105,7 +1109,7 @@ check_login_denied_days(char **newval, void **extra, GucSource source)
 	int		   *parsed;
 	bool		valid = true;
 
-	if (!split_guc_list(*newval, &rawstring, &elemlist))
+	if (!split_guc_list(*newval, true, &rawstring, &elemlist))
 		return false;
 
 	foreach(l, elemlist)
