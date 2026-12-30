@@ -623,7 +623,7 @@ static int password_reuse_interval = 0;
 static char *str_to_sha256(const char *password, const char *salt);
 
 static bool check_whitelist(char **newval, void **extra, GucSource source);
-static bool is_in_whitelist(char *username, char *whitelist);
+static bool is_in_whitelist(const char *username, const char *whitelist);
 static bool check_login_denied_hours(char **newval, void **extra, GucSource source);
 static void assign_login_denied_hours(const char *newval, void *extra);
 static bool check_login_denied_days(char **newval, void **extra, GucSource source);
@@ -737,151 +737,174 @@ static bool char_repeat_exceeds(const char *str, int max_repeat) {
   return false;
 }
 
+/*
+ * Rules applied to a user name or to a password, taken from the
+ * credcheck.username_* or credcheck.password_* settings.
+ */
+typedef struct StrPolicy
+{
+	const char *what;			/* "username" or "password", as in the settings */
+	const char *other_name;		/* the other one */
+	bool		ignore_case;
+	bool		refuse_other;	/* must not contain the other one */
+	int			min_length;
+	int			min_upper;
+	int			min_lower;
+	int			min_digit;
+	int			min_special;
+	int			min_repeat;
+	const char *contain;
+	const char *not_contain;
+} StrPolicy;
+
+/* Raise an error if there are not enough characters of a class. */
+static void
+check_min_count(const StrPolicy *policy, const char *class, int count, int min)
+{
+	if (count < min)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s does not contain the configured credcheck.%s_min_%s characters (%d)",
+						policy->what, policy->what, class, min)));
+}
+
+/*
+ * Check 'str' against the policy. 'other' is the password when a user name is
+ * checked and the user name when a password is checked, NULL when unknown.
+ */
+static void
+check_str_policy(const StrPolicy *policy, const char *str, const char *other)
+{
+	int			special = 0;
+	int			digit = 0;
+	int			upper = 0;
+	int			lower = 0;
+	const char *contain = policy->contain;
+	const char *not_contain = policy->not_contain;
+
+	/* checks has to be done by ignoring case */
+	if (policy->ignore_case)
+	{
+		str = to_nlower(str, INT_MAX);
+		if (other != NULL)
+			other = to_nlower(other, INT_MAX);
+		contain = to_nlower(contain, INT_MAX);
+		not_contain = to_nlower(not_contain, INT_MAX);
+	}
+
+	/* Rule 1: length, in characters */
+	if (pg_mbstrlen(str) < policy->min_length)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s length should match the configured credcheck.%s_min_length (%d)",
+						policy->what, policy->what, policy->min_length)));
+
+	/* Rule 2: username contains password, or password contains username */
+	if (other != NULL && policy->refuse_other && strstr(str, other))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s should not contain %s", policy->what, policy->other_name)));
+
+	/* Rule 3: contain characters */
+	if (contain[0] != '\0' && !str_contains(contain, str))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s does not contain the configured credcheck.%s_contain characters: %s",
+						policy->what, policy->what, contain)));
+
+	/* Rule 4: not contain characters */
+	if (not_contain[0] != '\0' && str_contains(not_contain, str))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s contains the configured credcheck.%s_not_contain unauthorized characters: %s",
+						policy->what, policy->what, not_contain)));
+
+	/* Rules 5 to 8: number of upper, lower, digit and special characters */
+	check_str_counters(str, &lower, &upper, &digit, &special);
+	if (!policy->ignore_case)
+	{
+		check_min_count(policy, "upper", upper, policy->min_upper);
+		check_min_count(policy, "lower", lower, policy->min_lower);
+	}
+	check_min_count(policy, "digit", digit, policy->min_digit);
+	check_min_count(policy, "special", special, policy->min_special);
+
+	/* Rule 9: minimum char repeat */
+	if (policy->min_repeat && char_repeat_exceeds(str, policy->min_repeat))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("%s characters are repeated more than the "
+						"configured credcheck.%s_min_repeat times (%d)",
+						policy->what, policy->what, policy->min_repeat)));
+}
+
+/* 'password' is NULL when it is not known, as in ALTER USER ... RENAME TO */
 static void
 username_check(const char *username, const char *password)
 {
-	int user_total_special = 0;
-	int user_total_digit = 0;
-	int user_total_upper = 0;
-	int user_total_lower = 0;
+	StrPolicy	policy = {
+		.what = "username",
+		.other_name = "password",
+		.ignore_case = username_ignore_case,
+		.refuse_other = username_contain_password,
+		.min_length = username_min_length,
+		.min_upper = username_min_upper,
+		.min_lower = username_min_lower,
+		.min_digit = username_min_digit,
+		.min_special = username_min_special,
+		.min_repeat = username_min_repeat,
+		.contain = username_contain,
+		.not_contain = username_not_contain,
+	};
 
-	char *tmp_pass = NULL;
-	char *tmp_user = NULL;
-	char *tmp_contains = NULL;
-	char *tmp_not_contains = NULL;
+	/* any string contains the empty one */
+	if (password != NULL && password[0] == '\0')
+		password = NULL;
 
-	/* checks has to be done by ignoring case */
-	if (username_ignore_case)
-	{
-		if (password != NULL && strlen(password) > 0)
-			tmp_pass = to_nlower(password, INT_MAX);
-		tmp_user = to_nlower(username, INT_MAX);
-		tmp_contains = to_nlower(username_contain, INT_MAX);
-		tmp_not_contains = to_nlower(username_not_contain, INT_MAX);
-	}
-	else
-	{
-		if (password != NULL && strlen(password) > 0)
-			tmp_pass = pstrdup(password);
-		tmp_user = pstrdup(username);
-		tmp_contains = pstrdup(username_contain);
-		tmp_not_contains = pstrdup(username_not_contain);
-	}
+	check_str_policy(&policy, username, password);
+}
 
-	/* Rule 1: username length, in characters */
-	if (pg_mbstrlen(tmp_user) < username_min_length)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg(gettext_noop("username length should match the configured %s (%d)"), 
-				     "credcheck.username_min_length", username_min_length)));
-		goto clean;
-	}
+static void
+password_check(const char *username, const char *password)
+{
+	StrPolicy	policy = {
+		.what = "password",
+		.other_name = "username",
+		.ignore_case = password_ignore_case,
+		.refuse_other = password_contain_username,
+		.min_length = password_min_length,
+		.min_upper = password_min_upper,
+		.min_lower = password_min_lower,
+		.min_digit = password_min_digit,
+		.min_special = password_min_special,
+		.min_repeat = password_min_repeat,
+		.contain = password_contain,
+		.not_contain = password_not_contain,
+	};
 
-	/* Rule 2: username contains password
-	 * Note:
-	 * tmp_pass is NULL for ALTER USER ... RENAME TO ...;
-	 * statement so this rule can not be applied.
-	 */
-	if (tmp_pass != NULL && username_contain_password)
-	{
-		if (strstr(tmp_user, tmp_pass)) {
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("username should not contain password"))));
-			goto clean;
-		}
-	}
+	Assert(username != NULL);
+	Assert(password != NULL);
 
-	/* Rule 3: contain characters */
-	if (tmp_contains != NULL && strlen(tmp_contains) > 0)
-	{
-		if (str_contains(tmp_contains, tmp_user) == false)
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("username does not contain the configured %s characters: %s"),
-	 						"credcheck.username_contain", tmp_contains)));
-			goto clean;
-		}
-	}
+	check_str_policy(&policy, password, username);
+}
 
-	/* Rule 4: not contain characters */
-	if (tmp_not_contains != NULL && strlen(tmp_not_contains) > 0)
-	{
-		if (str_contains(tmp_not_contains, tmp_user) == true)
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("username contains the configured %s unauthorized characters: %s"),
-						"credcheck.username_not_contain", tmp_not_contains)));
-			goto clean;
-		}
-	}
+/*
+ * Split a comma separated list for the GUC check hooks. On success the caller
+ * must release *rawstring, the elements point into it, and *elemlist.
+ */
+static bool
+split_guc_list(const char *value, char **rawstring, List **elemlist)
+{
+	/* Need a modifiable copy of string */
+	*rawstring = pstrdup(value);
+	if (SplitIdentifierString(*rawstring, ',', elemlist))
+		return true;
 
-	check_str_counters(tmp_user, &user_total_lower, &user_total_upper,
-		     &user_total_digit, &user_total_special);
-
-	/* Rule 5: total upper characters */
-	if (!username_ignore_case && user_total_upper < username_min_upper)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("username does not contain the configured %s characters (%d)",
-				     "credcheck.username_min_upper", username_min_upper)));
-		goto clean;
-	}
-
-	/* Rule 6: total lower characters */
-	if (!username_ignore_case && user_total_lower < username_min_lower)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("username does not contain the configured %s characters (%d)",
-				     "credcheck.username_min_lower", username_min_lower)));
-		goto clean;
-	}
-
-	/* Rule 7: total digits */
-	if (user_total_digit < username_min_digit)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("username does not contain the configured %s characters (%d)",
-				     "credcheck.username_min_digit", username_min_digit)));
-		goto clean;
-	}
-
-	/* Rule 8: total special */
-	if (user_total_special < username_min_special)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("username does not contain the configured %s characters (%d)",
-				     "credcheck.username_min_special", username_min_special)));
-		goto clean;
-	}
-
-	/* Rule 9: minimum char repeat */
-	if (username_min_repeat)
-	{
-		if (char_repeat_exceeds(tmp_user, username_min_repeat))
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				   errmsg(gettext_noop("%s characters are repeated more than the "
-						"configured %s times (%d)"), "username", "credcheck.username_min_repeat", username_min_repeat)));
-			goto clean;
-		}
-	}
-	clean:
-
-	/* tmp_pass is NULL when no password was given; pfree(NULL) is not allowed */
-	if (tmp_pass != NULL)
-		pfree(tmp_pass);
-	pfree(tmp_user);
-	pfree(tmp_contains);
-	pfree(tmp_not_contains);
+	/* syntax error in list */
+	GUC_check_errdetail("List syntax is invalid.");
+	pfree(*rawstring);
+	list_free(*elemlist);
+	return false;
 }
 
 /* We just check that the list is valid, no username existing check */
@@ -891,17 +914,8 @@ check_whitelist(char **newval, void **extra, GucSource source)
 	char	*rawstring;
 	List	*elemlist;
 
-	/* Need a modifiable copy of string */
-	rawstring = pstrdup(*newval);
-	/* Parse string into list of identifiers */
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-	{
-		/* syntax error in list */
-		GUC_check_errdetail("List syntax is invalid.");
-		pfree(rawstring);
-		list_free(elemlist);
+	if (!split_guc_list(*newval, &rawstring, &elemlist))
 		return false;
-	}
 
 	pfree(rawstring);
 	list_free(elemlist);
@@ -911,52 +925,45 @@ check_whitelist(char **newval, void **extra, GucSource source)
 
 /* check if the username is in the whitelist */
 static bool
-is_in_whitelist(char *username, char *whitelist)
+is_in_whitelist(const char *username, const char *whitelist)
 {
 	char	*rawstring;
 	List	*elemlist;
 	ListCell   *l;
-	int len =  0;
+	bool	found = false;
 
 	Assert(username != NULL);
 	Assert(whitelist != NULL);
 
-	len =  strlen(whitelist);
-	if (len == 0)
+	if (whitelist[0] == '\0')
 		return false;
 
 	/* Need a modifiable copy of string */
-	rawstring = palloc0(sizeof(char) * (len+1));
-	strcpy(rawstring, whitelist);
+	rawstring = pstrdup(whitelist);
 	/* Parse string into list of identifiers */
 	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-	{
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				errmsg("username list is invalid: %s", whitelist)));
-	}
 
+	/*
+	 * SplitIdentifierString() has converted the names to lower case unless
+	 * they are double quoted, like the SQL identifiers: "ALICE" is not the
+	 * role alice (issue #119).
+	 */
 	foreach(l, elemlist)
 	{
-		char	*tok = (char *) lfirst(l);
-
-		/*
-		 * The username is in the list. SplitIdentifierString() has converted
-		 * the names to lower case unless they are double quoted, like the SQL
-		 * identifiers: "ALICE" is not the role alice (issue #119).
-		 */
-		if (strcmp(tok, username) == 0)
+		if (strcmp((char *) lfirst(l), username) == 0)
 		{
-			list_free(elemlist);
-			pfree(rawstring);
-			return true;
+			found = true;
+			break;
 		}
 	}
 
 	list_free(elemlist);
 	pfree(rawstring);
 
-	return false;
+	return found;
 }
 
 /*
@@ -993,32 +1000,28 @@ check_login_denied_hours(char **newval, void **extra, GucSource source)
 	int			starts[LT_MAX_RANGES];
 	int			ends[LT_MAX_RANGES];
 	int			i = 0;
+	bool		valid = true;
 
-	rawstring = pstrdup(*newval);
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-	{
-		GUC_check_errdetail("List syntax is invalid.");
-		pfree(rawstring);
-		list_free(elemlist);
+	if (!split_guc_list(*newval, &rawstring, &elemlist))
 		return false;
-	}
+
 	if (list_length(elemlist) > LT_MAX_RANGES)
 	{
 		GUC_check_errdetail("At most %d time ranges are allowed.", LT_MAX_RANGES);
-		pfree(rawstring);
-		list_free(elemlist);
-		return false;
+		valid = false;
 	}
 
 	foreach(l, elemlist)
 	{
 		char	   *tok = (char *) lfirst(l);
 		char	   *dash = strchr(tok, '-');
-		int			start, end;
+		int			start = -1;
+		int			end = -1;
 
-		if (dash == NULL)
-			start = end = -1;
-		else
+		if (!valid)
+			break;
+
+		if (dash != NULL)
 		{
 			*dash = '\0';
 			start = parse_hhmm(tok, false);
@@ -1028,23 +1031,24 @@ check_login_denied_hours(char **newval, void **extra, GucSource source)
 		if (start < 0 || end < 0)
 		{
 			GUC_check_errdetail("Invalid time range \"%s\", expected HH:MM-HH:MM.", tok);
-			pfree(rawstring);
-			list_free(elemlist);
-			return false;
+			valid = false;
 		}
-		if (start == end)
+		else if (start == end)
 		{
 			GUC_check_errdetail("Time range \"%s\" is empty, use 00:00-24:00 for a whole day.", tok);
-			pfree(rawstring);
-			list_free(elemlist);
-			return false;
+			valid = false;
 		}
-		starts[i] = start;
-		ends[i] = end;
-		i++;
+		else
+		{
+			starts[i] = start;
+			ends[i] = end;
+			i++;
+		}
 	}
 	pfree(rawstring);
 	list_free(elemlist);
+	if (!valid)
+		return false;
 
 	/*
 	 * Allocate the result only once the whole value is known to be valid:
@@ -1073,18 +1077,19 @@ assign_login_denied_hours(const char *newval, void *extra)
 	login_denied_hours_parsed = (LoginDeniedHours *) extra;
 }
 
+static const char *const weekday_names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+
 /* Return the tm_wday number (0 = sunday) of a day name, or -1 */
 static int
 parse_weekday(const char *str)
 {
-	static const char *const short_names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
 	static const char *const long_names[] = {"sunday", "monday", "tuesday",
 		"wednesday", "thursday", "friday", "saturday"};
 	int		d;
 
 	for (d = 0; d < 7; d++)
 	{
-		if (pg_strcasecmp(str, short_names[d]) == 0 ||
+		if (pg_strcasecmp(str, weekday_names[d]) == 0 ||
 			pg_strcasecmp(str, long_names[d]) == 0)
 			return d;
 	}
@@ -1099,15 +1104,10 @@ check_login_denied_days(char **newval, void **extra, GucSource source)
 	ListCell   *l;
 	int			mask = 0;
 	int		   *parsed;
+	bool		valid = true;
 
-	rawstring = pstrdup(*newval);
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-	{
-		GUC_check_errdetail("List syntax is invalid.");
-		pfree(rawstring);
-		list_free(elemlist);
+	if (!split_guc_list(*newval, &rawstring, &elemlist))
 		return false;
-	}
 
 	foreach(l, elemlist)
 	{
@@ -1128,9 +1128,8 @@ check_login_denied_days(char **newval, void **extra, GucSource source)
 		if (first < 0 || last < 0)
 		{
 			GUC_check_errdetail("Invalid week day \"%s\", expected mon, tue, wed, thu, fri, sat, sun or a range like mon-fri.", tok);
-			pfree(rawstring);
-			list_free(elemlist);
-			return false;
+			valid = false;
+			break;
 		}
 		/* a range can wrap around the end of the week, e.g. fri-mon */
 		for (;;)
@@ -1143,6 +1142,8 @@ check_login_denied_days(char **newval, void **extra, GucSource source)
 	}
 	pfree(rawstring);
 	list_free(elemlist);
+	if (!valid)
+		return false;
 
 	parsed = (int *) guc_malloc(LOG, sizeof(int));
 	if (parsed == NULL)
@@ -1174,7 +1175,6 @@ check_login_time(Port *port)
 	struct pg_tm *tm;
 	int			minutes;
 	int			i;
-	static const char *const day_names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
 
 	if (login_denied_days_mask == 0 &&
 		(login_denied_hours_parsed == NULL || login_denied_hours_parsed->nranges == 0))
@@ -1200,7 +1200,7 @@ check_login_time(Port *port)
 				 errmsg("rejecting connection, user '%s' is not allowed to connect at this time",
 						port->user_name),
 				 errdetail_log("Logins are denied on %s by credcheck.login_denied_days.",
-							   day_names[tm->tm_wday])));
+							   weekday_names[tm->tm_wday])));
 
 	if (login_denied_hours_parsed == NULL)
 		return;
@@ -1225,152 +1225,6 @@ check_login_time(Port *port)
 								   start / 60, start % 60, end / 60, end % 60,
 								   tm->tm_hour, tm->tm_min)));
 	}
-}
-
-
-static void password_check(const char *username, const char *password)
-{
-
-	int pass_total_special = 0;
-	int pass_total_digit = 0;
-	int pass_total_upper = 0;
-	int pass_total_lower = 0;
-
-	char *tmp_pass = NULL;
-	char *tmp_user = NULL;
-	char *tmp_contains = NULL;
-	char *tmp_not_contains = NULL;
-
-	Assert(username != NULL);
-	Assert(password != NULL);
-
-	/* checks has to be done by ignoring case */
-	if (password_ignore_case)
-	{
-		tmp_pass = to_nlower(password, INT_MAX);
-		tmp_user = to_nlower(username, INT_MAX);
-		tmp_contains = to_nlower(password_contain, INT_MAX);
-		tmp_not_contains = to_nlower(password_not_contain, INT_MAX);
-	}
-	else
-	{
-		tmp_pass = pstrdup(password);
-		tmp_user = pstrdup(username);
-		tmp_contains = pstrdup(password_contain);
-		tmp_not_contains = pstrdup(password_not_contain);
-	}
-
-	/* Rule 1: password length, in characters */
-	if (pg_mbstrlen(tmp_pass) < password_min_length)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg(gettext_noop("password length should match the configured %s (%d)"),
-				     "credcheck.password_min_length", password_min_length)));
-		goto clean;
-	}
-
-	/* Rule 2: password contains username */
-	if (password_contain_username)
-	{
-		if (strstr(tmp_pass, tmp_user))
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("password should not contain username"))));
-			goto clean;
-		}
-	}
-
-	/* Rule 3: contain characters */
-	if (tmp_contains != NULL && strlen(tmp_contains) > 0)
-	{
-		if (str_contains(tmp_contains, tmp_pass) == false)
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("password does not contain the configured %s characters: %s"), 
-						"credcheck.password_contain", tmp_contains)));
-			goto clean;
-		}
-	}
-
-	/* Rule 4: not contain characters */
-	if (tmp_not_contains != NULL && strlen(tmp_not_contains) > 0)
-	{
-		if (str_contains(tmp_not_contains, tmp_pass) == true)
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-					errmsg(gettext_noop("password contains the configured %s unauthorized characters: %s"),
-						"credcheck.password_not_contain", tmp_not_contains)));
-			goto clean;
-		}
-	}
-
-	check_str_counters(tmp_pass, &pass_total_lower, &pass_total_upper,
-		     &pass_total_digit, &pass_total_special);
-
-	/* Rule 5: total upper characters */
-	if (!password_ignore_case && pass_total_upper < password_min_upper)
-	{
-		ereport(ERROR,
-			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("password does not contain the configured %s characters (%d)",
-				     "credcheck.password_min_upper", password_min_upper)));
-		goto clean;
-	}
-
-	/* Rule 6: total lower characters */
-	if (!password_ignore_case && pass_total_lower < password_min_lower)
-	{
-		ereport(ERROR,
-			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("password does not contain the configured %s characters (%d)",
-				     "credcheck.password_min_lower", password_min_lower)));
-		goto clean;
-	}
-
-	/* Rule 7: total digits */
-	if (pass_total_digit < password_min_digit)
-	{
-		ereport(ERROR,
-			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("password does not contain the configured %s characters (%d)",
-				     "credcheck.password_min_digit", password_min_digit)));
-		goto clean;
-	}
-
-	/* Rule 8: total special */
-	if (pass_total_special < password_min_special)
-	{
-		ereport(ERROR,
-			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				errmsg("password does not contain the configured %s characters (%d)",
-				     "credcheck.password_min_special", password_min_special)));
-		goto clean;
-	}
-
-	/* Rule 9: minimum char repeat */
-	if (password_min_repeat)
-	{
-		if (char_repeat_exceeds(tmp_pass, password_min_repeat))
-		{
-			ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				   errmsg("%s characters are repeated more than the "
-						"configured %s times (%d)", "password",
-						"credcheck.password_min_repeat", password_min_repeat)));
-			goto clean;
-		}
-	}
-
-	clean:
-
-	pfree(tmp_pass);
-	pfree(tmp_user);
-	pfree(tmp_contains);
-	pfree(tmp_not_contains);
 }
 
 static void
@@ -2633,7 +2487,7 @@ check_password(const char *username, const char *password,
 			 * temporarily elevated by cc_ProcessUtility().
 			 */
 			if (nocheck_running ||
-				is_in_whitelist((char *)username, username_whitelist))
+				is_in_whitelist(username, username_whitelist))
 				break;
 
 			username_check(username, password);
