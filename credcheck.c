@@ -419,7 +419,6 @@ typedef struct pgphSharedState
 
 /* Links to shared memory state */
 static pgphSharedState *pgph = NULL;
-static HTAB *pgph_hash = NULL;
 
 /* pgph memory-mapped store (process-local pointers into the mapping) */
 static char	     *pgph_base = NULL;
@@ -427,6 +426,10 @@ static PgphMmapHeader    *pgph_hdr = NULL;
 static int32	     *pgph_buckets = NULL;
 static PgphSlot	  *pgph_slots = NULL;
 static Size		pgph_mmap_size = 0;
+
+/* Is the password history available? Not without shared_preload_libraries. */
+#define PGPH_READY()	(pgph != NULL && pgph_base != NULL)
+
 static int pgph_max = 65535;
 static int pgaf_max = 1024;
 
@@ -490,6 +493,10 @@ static pgphEntry *pgph_tab_enter(pgphHashKey *key, bool *found);
 static void pgph_tab_remove(pgphHashKey *key);
 static void pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey);
 static void pgph_msync(int flags);
+static void pgph_make_key(pgphHashKey *key, const char *rolename, const char *password_hash);
+static pgphEntry *pgph_next_entry(int32 *pos, const char *rolename);
+static inline int32 pgph_slot_of(const pgphEntry *entry);
+static int	pgph_tab_remove_role(const char *rolename);
 static pgphEntry *pgph_slurp_legacy(int32 *n_out);
 static pgphEntry *pgph_slurp_resized(int32 *n_out);
 static pgafEntry *pgaf_entry_alloc(pgafHashKey *key, float failure_count);
@@ -1554,6 +1561,14 @@ password_guc(void)
  *
  * Callers must hold pgph->lock in exclusive mode.
  */
+static XLogRecPtr
+credcheck_xlog_insert(uint8 info, void *xlrec, int len)
+{
+	XLogBeginInsert();
+	XLogRegisterData((char *) xlrec, len);
+	return XLogInsert(RM_CREDCHECK_ID, info);
+}
+
 static void
 credcheck_xlog_pwd_add(const char *rolename, const char *password_hash,
 					   TimestampTz password_date)
@@ -1564,10 +1579,7 @@ credcheck_xlog_pwd_add(const char *rolename, const char *password_hash,
 	strlcpy(xlrec.rolename, rolename, NAMEDATALEN);
 	strlcpy(xlrec.password_hash, password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
 	xlrec.password_date = password_date;
-
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-	(void) XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_ADD);
+	(void) credcheck_xlog_insert(XLOG_CREDCHECK_PWD_ADD, &xlrec, sizeof(xlrec));
 }
 
 static void
@@ -1578,10 +1590,7 @@ credcheck_xlog_pwd_remove(const char *rolename, const char *password_hash)
 	memset(&xlrec, 0, sizeof(xlrec));
 	strlcpy(xlrec.rolename, rolename, NAMEDATALEN);
 	strlcpy(xlrec.password_hash, password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
-
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-	(void) XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_REMOVE);
+	(void) credcheck_xlog_insert(XLOG_CREDCHECK_PWD_REMOVE, &xlrec, sizeof(xlrec));
 }
 
 static void
@@ -1591,10 +1600,7 @@ credcheck_xlog_pwd_remove_user(const char *rolename)
 
 	memset(&xlrec, 0, sizeof(xlrec));
 	strlcpy(xlrec.rolename, rolename, NAMEDATALEN);
-
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-	(void) XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_REMOVE_USER);
+	(void) credcheck_xlog_insert(XLOG_CREDCHECK_PWD_REMOVE_USER, &xlrec, sizeof(xlrec));
 }
 
 static void
@@ -1609,16 +1615,37 @@ credcheck_xlog_pwd_reset(const char *rolename)
 		strlcpy(xlrec.rolename, rolename, NAMEDATALEN);
 	}
 
-	XLogBeginInsert();
-	XLogRegisterData((char *) &xlrec, sizeof(xlrec));
-
 	/*
 	 * pg_password_history_reset() is callable from a read-only SELECT, so
 	 * the surrounding transaction will not flush WAL on commit.  Force a
 	 * flush so that walsenders (and pg_current_wal_lsn() observers) see the
 	 * record promptly.
 	 */
-	XLogFlush(XLogInsert(RM_CREDCHECK_ID, XLOG_CREDCHECK_PWD_RESET));
+	XLogFlush(credcheck_xlog_insert(XLOG_CREDCHECK_PWD_RESET, &xlrec, sizeof(xlrec)));
+}
+
+/*
+ * Make the records of pg_password_history_timestamp() durable, see
+ * credcheck_xlog_pwd_reset() for why.
+ */
+static void
+credcheck_xlog_flush(void)
+{
+	XLogFlush(XactLastRecEnd);
+}
+
+/*
+ * The changes of the password history are replicated by the credcheck resource
+ * manager: they can not be done by the SQL functions during recovery.
+ */
+static void
+pgph_forbid_in_recovery(const char *funcname)
+{
+	if (RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("recovery is in progress"),
+				 errhint("%s() cannot be executed during recovery.", funcname)));
 }
 
 /*
@@ -1632,8 +1659,11 @@ credcheck_rmgr_redo(XLogReaderState *record)
 {
 	uint8		info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
 	char	   *rec = XLogRecGetData(record);
+	pgphHashKey key;
+	pgphEntry  *entry;
+	int32		pos = 0;
 
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return;
 
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
@@ -1642,14 +1672,9 @@ credcheck_rmgr_redo(XLogReaderState *record)
 	{
 		case XLOG_CREDCHECK_PWD_ADD:
 		{
-			pgphHashKey key;
-			pgphEntry  *entry;
 			xl_credcheck_pwd_add *xlrec = (xl_credcheck_pwd_add *) rec;
 
-			memset(&key, 0, sizeof(key));
-			strlcpy(key.rolename, xlrec->rolename, NAMEDATALEN);
-			strlcpy(key.password_hash, xlrec->password_hash,
-					PG_SHA256_DIGEST_STRING_LENGTH);
+			pgph_make_key(&key, xlrec->rolename, xlrec->password_hash);
 			entry = pgph_entry_alloc(&key, xlrec->password_date);
 			/* the entry can exist with another date */
 			if (entry != NULL)
@@ -1658,91 +1683,39 @@ credcheck_rmgr_redo(XLogReaderState *record)
 		}
 		case XLOG_CREDCHECK_PWD_REMOVE:
 		{
-			pgphHashKey key;
 			xl_credcheck_pwd_remove *xlrec = (xl_credcheck_pwd_remove *) rec;
 
-			memset(&key, 0, sizeof(key));
-			strlcpy(key.rolename, xlrec->rolename, NAMEDATALEN);
-			strlcpy(key.password_hash, xlrec->password_hash,
-					PG_SHA256_DIGEST_STRING_LENGTH);
+			pgph_make_key(&key, xlrec->rolename, xlrec->password_hash);
 			pgph_tab_remove(&key);
 			break;
 		}
 		case XLOG_CREDCHECK_PWD_REMOVE_USER:
-		{
-			int32	_i;
-			xl_credcheck_pwd_remove_user *xlrec = (xl_credcheck_pwd_remove_user *) rec;
-
-			for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-			{
-				pgphEntry  *entry;
-
-				if (!pgph_slots[_i].used)
-					continue;
-				entry = &pgph_slots[_i].entry;
-				if (strcmp(entry->key.rolename, xlrec->rolename) == 0)
-					pgph_tab_remove(&entry->key);
-			}
+			(void) pgph_tab_remove_role(((xl_credcheck_pwd_remove_user *) rec)->rolename);
 			break;
-		}
 		case XLOG_CREDCHECK_PWD_RENAME:
 		{
-			int32	_i;
 			xl_credcheck_pwd_rename *xlrec = (xl_credcheck_pwd_rename *) rec;
 
-			for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+			while ((entry = pgph_next_entry(&pos, xlrec->oldname)) != NULL)
 			{
-				pgphEntry  *entry;
-
-				if (!pgph_slots[_i].used)
-					continue;
-				entry = &pgph_slots[_i].entry;
-				if (strcmp(entry->key.rolename, xlrec->oldname) == 0)
-				{
-					pgphHashKey key;
-
-					memset(&key, 0, sizeof(key));
-					strlcpy(key.rolename, xlrec->newname, NAMEDATALEN);
-					strlcpy(key.password_hash, entry->key.password_hash,
-							PG_SHA256_DIGEST_STRING_LENGTH);
-					pgph_tab_rekey(entry, &key);
-				}
+				pgph_make_key(&key, xlrec->newname, entry->key.password_hash);
+				pgph_tab_rekey(entry, &key);
 			}
 			break;
 		}
 		case XLOG_CREDCHECK_PWD_RESET:
 		{
-			int32	_i;
 			xl_credcheck_pwd_reset *xlrec = (xl_credcheck_pwd_reset *) rec;
 
-			for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-			{
-				pgphEntry  *entry;
-
-				if (!pgph_slots[_i].used)
-					continue;
-				entry = &pgph_slots[_i].entry;
-				if (!xlrec->has_user ||
-					strcmp(entry->key.rolename, xlrec->rolename) == 0)
-					pgph_tab_remove(&entry->key);
-			}
+			(void) pgph_tab_remove_role(xlrec->has_user ? xlrec->rolename : NULL);
 			break;
 		}
 		case XLOG_CREDCHECK_PWD_TIMESTAMP:
 		{
-			int32	_i;
 			xl_credcheck_pwd_timestamp *xlrec = (xl_credcheck_pwd_timestamp *) rec;
 
-			for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-			{
-				pgphEntry  *entry;
-
-				if (!pgph_slots[_i].used)
-					continue;
-				entry = &pgph_slots[_i].entry;
-				if (strcmp(entry->key.rolename, xlrec->rolename) == 0)
-					entry->password_date = xlrec->new_timestamp;
-			}
+			while ((entry = pgph_next_entry(&pos, xlrec->rolename)) != NULL)
+				entry->password_date = xlrec->new_timestamp;
 			break;
 		}
 		default:
@@ -1832,6 +1805,14 @@ credcheck_rmgr_identify(uint8 info)
 	}
 	return NULL;
 }
+#else
+/* No custom resource manager before PostgreSQL 15: nothing to log */
+#define credcheck_xlog_pwd_add(rolename, password_hash, password_date) ((void) 0)
+#define credcheck_xlog_pwd_remove(rolename, password_hash) ((void) 0)
+#define credcheck_xlog_pwd_remove_user(rolename) ((void) 0)
+#define credcheck_xlog_pwd_reset(rolename) ((void) 0)
+#define credcheck_xlog_flush() ((void) 0)
+#define pgph_forbid_in_recovery(funcname) ((void) 0)
 #endif		/* PG_VERSION_NUM >= 150000 */
 
 
@@ -1839,7 +1820,7 @@ static void
 rename_user_in_history(const char *username, const char *newname)
 {
 	pgphEntry  *entry;
-	int32	_i;
+	int32		pos = 0;
 	int	 num_changed = 0;
 
 	/*
@@ -1852,32 +1833,23 @@ rename_user_in_history(const char *username, const char *newname)
 	Assert(newname != NULL);
 
 	/* Safety check ... shouldn't get here unless shmem is set up. */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return;
 
 	elog(DEBUG1, "renaming user %s to %s into password history", username, newname);
 
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
 
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	/* update the key of matching entries */
+	while ((entry = pgph_next_entry(&pos, username)) != NULL)
 	{
-		if (!pgph_slots[_i].used)
-			continue;
-		entry = &pgph_slots[_i].entry;
-		/* update the key of matching entries */
-		if (strcmp(entry->key.rolename, username) == 0)
-		{
-			pgphHashKey key;
-			memset(&key, 0, sizeof(key));
-			strcpy(key.rolename, newname) ;
-			strcpy(key.password_hash, entry->key.password_hash);
-#if PG_VERSION_NUM >= 150000
-			credcheck_xlog_pwd_remove(username, key.password_hash);
-			credcheck_xlog_pwd_add(newname, key.password_hash, entry->password_date);
-#endif
-			pgph_tab_rekey(entry, &key);
-			num_changed++;
-		}
+		pgphHashKey key;
+
+		pgph_make_key(&key, newname, entry->key.password_hash);
+		credcheck_xlog_pwd_remove(username, key.password_hash);
+		credcheck_xlog_pwd_add(newname, key.password_hash, entry->password_date);
+		pgph_tab_rekey(entry, &key);
+		num_changed++;
 	}
 
 	if (num_changed > 0)
@@ -1914,10 +1886,6 @@ entry_cmp(const void *lhs, const void *rhs)
 static void
 remove_user_from_history(const char *username)
 {
-	int32	num_removed = 0;
-	pgphEntry  *entry;
-	int32	_i;
-
 	/*
 	 * Always follow the role, even when the reuse policy is not enabled in
 	 * this session: the policy GUCs can be set per role or per session, and
@@ -1927,7 +1895,7 @@ remove_user_from_history(const char *username)
 	Assert(username != NULL);
 
 	/* Safety check ... shouldn't get here unless shmem is set up. */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return;
 
 	elog(DEBUG1, "removing user %s from password history", username);
@@ -1935,25 +1903,10 @@ remove_user_from_history(const char *username)
 	/* Lookup the hash table entry with exclusive lock. */
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
 
-	/* Scan all slots to find the entries to remove */
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	/* Flush the change to disk */
+	if (pgph_tab_remove_role(username) > 0)
 	{
-		if (!pgph_slots[_i].used)
-			continue;
-		entry = &pgph_slots[_i].entry;
-		if (strcmp(entry->key.rolename, username) == 0)
-		{
-			pgph_tab_remove(&entry->key);
-			num_removed++;
-		}
-	}
-
-	/* Flush the new entry to disk */
-	if (num_removed > 0)
-	{
-#if PG_VERSION_NUM >= 150000
 		credcheck_xlog_pwd_remove_user(username);
-#endif
 		flush_password_history();
 	}
 
@@ -2073,17 +2026,15 @@ ph_evict_oldest(void)
 	int32		start = 0;
 	int32		victim = -1;
 	int32		most = 0;
+	int32		pos = 0;
 	pgphEntry  *entry;
 
 	idx = palloc_extended(pgph_hdr->capacity * sizeof(int32), MCXT_ALLOC_NO_OOM);
 	if (idx == NULL)
 		return;
 
-	for (i = 0; i < (int32) pgph_hdr->capacity; i++)
-	{
-		if (pgph_slots[i].used)
-			idx[n++] = i;
-	}
+	while ((entry = pgph_next_entry(&pos, NULL)) != NULL)
+		idx[n++] = pgph_slot_of(entry);
 	qsort(idx, n, sizeof(int32), ph_slot_cmp);
 
 	for (i = 1; i <= n; i++)
@@ -2111,9 +2062,7 @@ ph_evict_oldest(void)
 			(errmsg("password history is full, removing the oldest password of role \"%s\"",
 					entry->key.rolename),
 			 errhint("You should increase credcheck.history_max_size.")));
-#if PG_VERSION_NUM >= 150000
 	credcheck_xlog_pwd_remove(entry->key.rolename, entry->key.password_hash);
-#endif
 	pgph_tab_remove(&entry->key);
 }
 
@@ -2124,6 +2073,7 @@ ph_evict_oldest(void)
 static void
 ph_shared_save(const PhPendingOp *op)
 {
+	pgphEntry  *entry;
 	pgphEntry **entries = NULL;
 	TimestampTz *dates = NULL;
 	bool	   *remove = NULL;
@@ -2131,19 +2081,16 @@ ph_shared_save(const PhPendingOp *op)
 	int			nentries = 0;
 	int			n = 0;
 	int			nchanged = 0;
-	int32		_i;
+	int32		pos = 0;
+	int			i;
 
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return;
 
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
 
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-	{
-		if (pgph_slots[_i].used &&
-			strcmp(pgph_slots[_i].entry.key.rolename, op->rolename) == 0)
-			nentries++;
-	}
+	while (pgph_next_entry(&pos, op->rolename) != NULL)
+		nentries++;
 
 	/*
 	 * Without memory the old entries are not removed this time, but the new
@@ -2158,29 +2105,24 @@ ph_shared_save(const PhPendingOp *op)
 
 	if (entries != NULL && dates != NULL && remove != NULL)
 	{
-		for (_i = 0; _i < (int32) pgph_hdr->capacity && n < nentries; _i++)
-		{
-			if (pgph_slots[_i].used &&
-				strcmp(pgph_slots[_i].entry.key.rolename, op->rolename) == 0)
-				entries[n++] = &pgph_slots[_i].entry;
-		}
+		pos = 0;
+		while (n < nentries && (entry = pgph_next_entry(&pos, op->rolename)) != NULL)
+			entries[n++] = entry;
 		qsort(entries, n, sizeof(pgphEntry *), entry_cmp);
-		for (_i = 0; _i < n; _i++)
-			dates[_i] = entries[_i]->password_date;
+		for (i = 0; i < n; i++)
+			dates[i] = entries[i]->password_date;
 		ph_trim_select(dates, n, op->reuse_history, op->reuse_interval,
 					   GetCurrentTimestamp(), remove);
 
-		for (_i = 0; _i < n; _i++)
+		for (i = 0; i < n; i++)
 		{
-			if (!remove[_i])
+			if (!remove[i])
 				continue;
 			elog(DEBUG1, "removing entry from the history (%s)",
-				 entries[_i]->key.rolename);
-#if PG_VERSION_NUM >= 150000
-			credcheck_xlog_pwd_remove(entries[_i]->key.rolename,
-									  entries[_i]->key.password_hash);
-#endif
-			pgph_tab_remove(&entries[_i]->key);
+				 entries[i]->key.rolename);
+			credcheck_xlog_pwd_remove(entries[i]->key.rolename,
+									  entries[i]->key.password_hash);
+			pgph_tab_remove(&entries[i]->key);
 			nchanged++;
 		}
 	}
@@ -2192,19 +2134,18 @@ ph_shared_save(const PhPendingOp *op)
 		pfree(remove);
 
 	/* add the new password, unless it is already there */
-	memset(&key, 0, sizeof(key));
-	strlcpy(key.rolename, op->rolename, NAMEDATALEN);
-	strlcpy(key.password_hash, op->password_hash, PG_SHA256_DIGEST_STRING_LENGTH);
-	if (pgph_tab_find(&key) == NULL && pgph_hdr->freehead == -1)
-		ph_evict_oldest();
-	if (pgph_tab_find(&key) == NULL && pgph_entry_alloc(&key, op->date) != NULL)
+	pgph_make_key(&key, op->rolename, op->password_hash);
+	if (pgph_tab_find(&key) == NULL)
 	{
-		elog(DEBUG1, "Add new entry in history hash table: (%s, '%s')",
-			 op->rolename, timestamptz_to_str(op->date));
-#if PG_VERSION_NUM >= 150000
-		credcheck_xlog_pwd_add(op->rolename, op->password_hash, op->date);
-#endif
-		nchanged++;
+		if (pgph_hdr->freehead == -1)
+			ph_evict_oldest();
+		if (pgph_entry_alloc(&key, op->date) != NULL)
+		{
+			elog(DEBUG1, "Add new entry in history hash table: (%s, '%s')",
+				 op->rolename, timestamptz_to_str(op->date));
+			credcheck_xlog_pwd_add(op->rolename, op->password_hash, op->date);
+			nchanged++;
+		}
 	}
 
 	if (nchanged > 0)
@@ -2341,7 +2282,9 @@ ph_effective_history(const char *username, int *nentries)
 	int			n = 0;
 	int			size;
 	ListCell   *lc;
-	int32		_i;
+	pgphEntry  *entry;
+	int32		pos = 0;
+	int			i;
 
 	foreach(lc, ph_pending)
 	{
@@ -2356,18 +2299,16 @@ ph_effective_history(const char *username, int *nentries)
 	/* committed entries of these roles, room for the pending saves */
 	size = list_length(ph_pending) + 1;
 	LWLockAcquire(pgph->lock, LW_SHARED);
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	while ((entry = pgph_next_entry(&pos, NULL)) != NULL)
 	{
-		if (pgph_slots[_i].used &&
-			ph_name_in_list(names, pgph_slots[_i].entry.key.rolename))
+		if (ph_name_in_list(names, entry->key.rolename))
 			size++;
 	}
 	local = (PhLocalEntry *) palloc0(size * sizeof(PhLocalEntry));
-	for (_i = 0; _i < (int32) pgph_hdr->capacity && n < size; _i++)
+	pos = 0;
+	while (n < size && (entry = pgph_next_entry(&pos, NULL)) != NULL)
 	{
-		pgphEntry  *entry = &pgph_slots[_i].entry;
-
-		if (!pgph_slots[_i].used || !ph_name_in_list(names, entry->key.rolename))
+		if (!ph_name_in_list(names, entry->key.rolename))
 			continue;
 		strlcpy(local[n].rolename, entry->key.rolename, NAMEDATALEN);
 		strlcpy(local[n].password_hash, entry->key.password_hash,
@@ -2392,8 +2333,7 @@ ph_effective_history(const char *username, int *nentries)
 				bool	   *remove = palloc(Max(n, 1) * sizeof(bool));
 				bool		found = false;
 				int			m = 0;
-				int			i,
-							j;
+				int			j;
 
 				for (i = 0; i < n; i++)
 				{
@@ -2439,17 +2379,17 @@ ph_effective_history(const char *username, int *nentries)
 				break;
 			}
 			case PH_OP_RENAME:
-				for (_i = 0; _i < n; _i++)
+				for (i = 0; i < n; i++)
 				{
-					if (local[_i].used && strcmp(local[_i].rolename, op->rolename) == 0)
-						strlcpy(local[_i].rolename, op->newname, NAMEDATALEN);
+					if (local[i].used && strcmp(local[i].rolename, op->rolename) == 0)
+						strlcpy(local[i].rolename, op->newname, NAMEDATALEN);
 				}
 				break;
 			case PH_OP_DROP:
-				for (_i = 0; _i < n; _i++)
+				for (i = 0; i < n; i++)
 				{
-					if (local[_i].used && strcmp(local[_i].rolename, op->rolename) == 0)
-						local[_i].used = false;
+					if (local[i].used && strcmp(local[i].rolename, op->rolename) == 0)
+						local[i].used = false;
 				}
 				break;
 		}
@@ -2514,7 +2454,7 @@ check_password_reuse(const char *username, Oid roleid, const char *password)
 		return false;
 
 	/* Safety check... */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return false;
 
 	/*
@@ -4600,9 +4540,6 @@ pgph_mmap_attach(void)
 	pgph_hdr = (PgphMmapHeader *) pgph_base;
 	pgph_buckets = (int32 *) (pgph_base + pgph_bucket_off());
 	pgph_slots = (PgphSlot *) (pgph_base + pgph_slots_off(nbuckets));
-
-	/* liveness sentinel so the existing "if (!pgph_hash)" guards keep working */
-	pgph_hash = (HTAB *) pgph_base;
 }
 
 /* Initialise an empty table (first process / holds the lock). */
@@ -4747,63 +4684,109 @@ pgph_tab_enter(pgphHashKey *key, bool *found)
 	return &pgph_slots[idx].entry;
 }
 
-static bool
-pgph_unlink_from_bucket(uint32 b, int32 target)
+/* Slot number of an entry of the store */
+static inline int32
+pgph_slot_of(const pgphEntry *entry)
 {
-	int32	idx = pgph_buckets[b];
-	int32	prev = -1;
+	return (int32) ((const PgphSlot *) ((const char *) entry
+										- offsetof(PgphSlot, entry)) - pgph_slots);
+}
 
-	while (idx != -1)
+/* Remove a used slot from the chain of its bucket. */
+static void
+pgph_unlink_from_bucket(int32 target)
+{
+	int32	   *link = &pgph_buckets[pgph_bucket_of(&pgph_slots[target].entry.key)];
+
+	while (*link != -1)
 	{
-		if (idx == target)
+		if (*link == target)
 		{
-			if (prev == -1)
-				pgph_buckets[b] = pgph_slots[idx].next;
-			else
-				pgph_slots[prev].next = pgph_slots[idx].next;
-			return true;
+			*link = pgph_slots[target].next;
+			return;
 		}
-		prev = idx;
-		idx = pgph_slots[idx].next;
+		link = &pgph_slots[*link].next;
 	}
-	return false;
+}
+
+/* Release the slot of an entry. */
+static void
+pgph_tab_free(pgphEntry *entry)
+{
+	int32		idx = pgph_slot_of(entry);
+
+	pgph_unlink_from_bucket(idx);
+	pgph_slots[idx].used = 0;
+	pgph_slots[idx].next = pgph_hdr->freehead;
+	pgph_hdr->freehead = idx;
+	pgph_hdr->nused--;
 }
 
 static void
 pgph_tab_remove(pgphHashKey *key)
 {
-	uint32	b = pgph_bucket_of(key);
-	int32	idx = pgph_buckets[b];
+	pgphEntry  *entry = pgph_tab_find(key);
 
-	while (idx != -1)
+	if (entry != NULL)
+		pgph_tab_free(entry);
+}
+
+/* Build the key of an entry, the bytes after the strings must be zeroed. */
+static void
+pgph_make_key(pgphHashKey *key, const char *rolename, const char *password_hash)
+{
+	memset(key, 0, sizeof(*key));
+	strlcpy(key->rolename, rolename, sizeof(key->rolename));
+	strlcpy(key->password_hash, password_hash, sizeof(key->password_hash));
+}
+
+/*
+ * Sequential scan of the entries, those of a role only unless rolename is NULL.
+ * *pos must be 0 at the first call. The entry returned can be removed or have
+ * its key changed by the caller, that holds pgph->lock.
+ */
+static pgphEntry *
+pgph_next_entry(int32 *pos, const char *rolename)
+{
+	while (*pos < (int32) pgph_hdr->capacity)
 	{
-		PgphSlot   *s = &pgph_slots[idx];
+		PgphSlot   *s = &pgph_slots[(*pos)++];
 
-		if (s->used && memcmp(&s->entry.key, key, sizeof(pgphHashKey)) == 0)
-		{
-			(void) pgph_unlink_from_bucket(b, idx);
-			s->used = 0;
-			s->next = pgph_hdr->freehead;
-			pgph_hdr->freehead = idx;
-			pgph_hdr->nused--;
-			return;
-		}
-		idx = s->next;
+		if (s->used &&
+			(rolename == NULL || strcmp(s->entry.key.rolename, rolename) == 0))
+			return &s->entry;
 	}
+	return NULL;
+}
+
+/*
+ * Remove all the entries of a role, or the whole history when rolename is
+ * NULL. Returns the number of entries removed.
+ */
+static int
+pgph_tab_remove_role(const char *rolename)
+{
+	pgphEntry  *entry;
+	int32		pos = 0;
+	int			num_removed = 0;
+
+	while ((entry = pgph_next_entry(&pos, rolename)) != NULL)
+	{
+		pgph_tab_free(entry);
+		num_removed++;
+	}
+	return num_removed;
 }
 
 /* Change the key of an existing entry (ALTER ROLE ... RENAME). */
 static void
 pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey)
 {
-	int32	idx = (int32) ((PgphSlot *) ((char *) entry
-				- offsetof(PgphSlot, entry)) - pgph_slots);
-	uint32	oldb = pgph_bucket_of(&pgph_slots[idx].entry.key);
-	uint32	newb;
+	int32		idx = pgph_slot_of(entry);
+	uint32		newb = pgph_bucket_of(newkey);
 
-	(void) pgph_unlink_from_bucket(oldb, idx);
-	pgph_slots[idx].entry.key = *newkey;
-	newb = pgph_bucket_of(newkey);
+	pgph_unlink_from_bucket(idx);
+	entry->key = *newkey;
 	pgph_slots[idx].next = pgph_buckets[newb];
 	pgph_buckets[newb] = idx;
 }
@@ -5051,7 +5034,6 @@ pgph_shmem_startup(void)
 		(void) munmap(pgph_base, pgph_mmap_size);
 #endif
 	pgph = NULL;
-	pgph_hash = NULL;
 	pgph_base = NULL;
 	pgph_hdr = NULL;
 
@@ -5237,7 +5219,7 @@ pgaf_entry_alloc(pgafHashKey *key, float failure_count)
 static void
 flush_password_history(void)
 {
-	if (!pgph || !pgph_base)
+	if (!PGPH_READY())
 		return;
 
 	elog(DEBUG1, "flushing password history (msync) to file %s", PGPH_DUMP_FILE);
@@ -5293,29 +5275,17 @@ Datum
 pg_password_history_reset(PG_FUNCTION_ARGS)
 {
 	char	*username;
-	int	 num_removed = 0;
-	int32	_i;
-	pgphEntry  *entry;
+	int	 num_removed;
 
 	/* Safety check... */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return 0;
 
 	/* Only superusers can reset the history */
 	if (!superuser())
 		ereport(ERROR, (errmsg("only superuser can reset password history")));
 
-	/*
-	 * Mutations are replicated through the credcheck custom WAL resource
-	 * manager, so this function must not be invoked while in recovery.
-	 */
-#if PG_VERSION_NUM >= 150000
-	if (RecoveryInProgress())
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("recovery is in progress"),
-				 errhint("pg_password_history_reset() cannot be executed during recovery.")));
-#endif
+	pgph_forbid_in_recovery("pg_password_history_reset");
 
 	/* Get the username to filter the entries to remove if one specified */
 	if (PG_NARGS() > 0)
@@ -5326,24 +5296,12 @@ pg_password_history_reset(PG_FUNCTION_ARGS)
 	/* Lookup the hash table entry with exclusive lock. */
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
 
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
-	{
-		if (!pgph_slots[_i].used)
-			continue;
-		entry = &pgph_slots[_i].entry;
-		if (username == NULL || strcmp(entry->key.rolename, username) == 0)
-		{
-			pgph_tab_remove(&entry->key);
-			num_removed++;
-		}
-	}
+	num_removed = pgph_tab_remove_role(username);
 
 	/* Flush the new entry to disk */
 	if (num_removed > 0)
 	{
-#if PG_VERSION_NUM >= 150000
 		credcheck_xlog_pwd_reset(username);
-#endif
 		flush_password_history();
 	}
 
@@ -5365,7 +5323,7 @@ pg_password_history(PG_FUNCTION_ARGS)
 	Tuplestorestate *tupstore;
 	MemoryContext per_query_ctx;
 	MemoryContext oldcontext;
-	int32	_i;
+	int32		pos = 0;
 	pgphEntry  *entry;
 	/*
 	 * The hash is a single round of (HMAC-)SHA256 and the one of the current
@@ -5376,7 +5334,7 @@ pg_password_history(PG_FUNCTION_ARGS)
 	bool		show_hash = superuser();
 
 	/* Safety check... */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("credcheck must be loaded via shared_preload_libraries to use password history")));
@@ -5416,15 +5374,11 @@ pg_password_history(PG_FUNCTION_ARGS)
 	 */
 	LWLockAcquire(pgph->lock, LW_SHARED);
 
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	while ((entry = pgph_next_entry(&pos, NULL)) != NULL)
 	{
 		Datum	   values[PG_PASSWORD_HISTORY_COLS];
 		bool	    nulls[PG_PASSWORD_HISTORY_COLS];
 		int		     i = 0;
-
-		if (!pgph_slots[_i].used)
-			continue;
-		entry = &pgph_slots[_i].entry;
 
 		memset(values, 0, sizeof(values));
 		memset(nulls, 0, sizeof(nulls));
@@ -5458,53 +5412,32 @@ pg_password_history_timestamp(PG_FUNCTION_ARGS)
 	TimestampTz new_timestamp = PG_GETARG_TIMESTAMPTZ(1);
 	pgphEntry  *entry;
 	int	 num_changed = 0;
-	int32	_i;
+	int32		pos = 0;
 
 	/* Safety check... */
-	if (!pgph || !pgph_hash)
+	if (!PGPH_READY())
 		return 0;
 
 	/* Only superusers can reset the history */
 	if (!superuser())
 		ereport(ERROR, (errmsg("only superuser can change timestamp in password history")));
 
-	/*
-	 * Mutations are replicated through the credcheck custom WAL resource
-	 * manager, so this function must not be invoked while in recovery.
-	 */
-#if PG_VERSION_NUM >= 150000
-	if (RecoveryInProgress())
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("recovery is in progress"),
-				 errhint("pg_password_history_timestamp() cannot be executed during recovery.")));
-#endif
+	pgph_forbid_in_recovery("pg_password_history_timestamp");
 
 	/* Lookup the hash table entry with exclusive lock. */
 	LWLockAcquire(pgph->lock, LW_EXCLUSIVE);
 
-	for (_i = 0; _i < (int32) pgph_hdr->capacity; _i++)
+	while ((entry = pgph_next_entry(&pos, username)) != NULL)
 	{
-		if (!pgph_slots[_i].used)
-			continue;
-		entry = &pgph_slots[_i].entry;
-		if (strcmp(entry->key.rolename, username) == 0)
-		{
-			entry->password_date = new_timestamp;
-#if PG_VERSION_NUM >= 150000
-			credcheck_xlog_pwd_add(username, entry->key.password_hash, new_timestamp);
-#endif
-			num_changed++;
-		}
+		entry->password_date = new_timestamp;
+		credcheck_xlog_pwd_add(username, entry->key.password_hash, new_timestamp);
+		num_changed++;
 	}
 
 	/* Flush the new entry to disk */
 	if (num_changed > 0)
 	{
-#if PG_VERSION_NUM >= 150000
-		/* See credcheck_xlog_pwd_reset() for why we flush. */
-		XLogFlush(XactLastRecEnd);
-#endif
+		credcheck_xlog_flush();
 		flush_password_history();
 	}
 
