@@ -36,3 +36,11 @@ DROP USER credtest2;
 SELECT * FROM pg_password_history WHERE rolename = 'credtest2';
 -- Reset the password history
 SELECT pg_password_history_reset();
+
+-- A password set at an infinite date in the past is out of the reuse interval
+SET credcheck.password_reuse_interval = 10;
+CREATE USER credtest_inf PASSWORD 'J8YuRe=6O';
+SELECT pg_password_history_timestamp('credtest_inf', '-infinity');
+ALTER USER credtest_inf PASSWORD 'J8YuRe=6O';
+DROP USER credtest_inf;
+RESET credcheck.password_reuse_interval;

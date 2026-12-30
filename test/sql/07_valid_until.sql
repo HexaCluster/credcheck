@@ -225,3 +225,22 @@ SELECT rolname, rolvaliduntil > now() AS renewed FROM pg_roles WHERE rolname = '
 SET credcheck.password_valid_until TO DEFAULT;
 DROP USER expired;
 DROP ROLE expired_group;
+
+-- An infinite date in the past is under the minimum number of days and not
+-- beyond the maximum, and the reverse for an infinite date in the future.
+CREATE USER inf_role PASSWORD 'Inf1nitePass';
+SET credcheck.password_valid_until TO 30;
+-- fail
+ALTER USER inf_role VALID UNTIL '-infinity';
+CREATE USER inf_role2 PASSWORD 'Inf1nitePass' VALID UNTIL '-infinity';
+-- success
+ALTER USER inf_role VALID UNTIL 'infinity';
+SET credcheck.password_valid_until TO DEFAULT;
+SET credcheck.password_valid_max TO 90;
+-- fail
+ALTER USER inf_role VALID UNTIL 'infinity';
+-- success, the password is expired
+ALTER USER inf_role VALID UNTIL '-infinity';
+SELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname LIKE 'inf\_role%' ORDER BY 1;
+SET credcheck.password_valid_max TO DEFAULT;
+DROP USER inf_role;

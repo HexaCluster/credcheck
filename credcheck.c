@@ -1813,10 +1813,19 @@ typedef struct PhLocalEntry
 	bool		used;
 } PhLocalEntry;
 
-/* Number of whole days elapsed from 'start' to 'end', negative if it is before */
+/*
+ * Number of whole days elapsed from 'start' to 'end', negative if it is before.
+ * The infinite dates are the limits of the 64 bits integers: a subtraction
+ * would overflow and '-infinity' be seen as a date in the future.
+ */
 static int
 days_between(TimestampTz start, TimestampTz end)
 {
+	if (TIMESTAMP_IS_NOBEGIN(end) || TIMESTAMP_IS_NOEND(start))
+		return INT_MIN;
+	if (TIMESTAMP_IS_NOEND(end) || TIMESTAMP_IS_NOBEGIN(start))
+		return INT_MAX;
+
 	return (int) (((float8) (end - start)) / 1000000.0 / 86400);
 }
 
