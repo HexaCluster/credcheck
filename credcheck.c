@@ -5976,8 +5976,8 @@ credcheck_max_auth_failure(Port *port, int status)
 			elog(DEBUG1, "Auth failure count for user %s is %d, fired by status: %d",
 				 port->user_name, fail_num, status);
 
-			/* register the auth failure if we not reach allowed max failure */
-			if (status == STATUS_ERROR && fail_num <= fail_max)
+			/* register the auth failure if the role is not already banned */
+			if (status == STATUS_ERROR && fail_num < fail_max)
 				fail_num = save_auth_failure(userOid);
 
 			/* reject, this account has been banned */
