@@ -5251,25 +5251,29 @@ pg_check_password(PG_FUNCTION_ARGS)
 }
 
 /*
- * Cheap, case-insensitive test for the substring "passw", used to avoid
- * lexing every single log line when there cannot be a password to redact.
+ * Cheap, case-insensitive search of a word in [p, end). 'word' must be in lower
+ * case and start with a letter.
+ */
+static bool
+range_has_word(const char *p, const char *end, const char *word, size_t len)
+{
+	for (; (size_t) (end - p) >= len; p++)
+	{
+		if ((*p | 0x20) == word[0] && pg_strncasecmp(p, word, len) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Look for "passw", used to avoid lexing every single log line when there
+ * cannot be a password to redact: all the names whose value is masked contain
+ * it, see mask_sql().
  */
 static bool
 query_has_password(const char *s)
 {
-	if (s == NULL)
-		return false;
-
-	for (; *s; s++)
-	{
-		if ((s[0] == 'p' || s[0] == 'P') &&
-			(s[1] == 'a' || s[1] == 'A') &&
-			(s[2] == 's' || s[2] == 'S') &&
-			(s[3] == 's' || s[3] == 'S') &&
-			(s[4] == 'w' || s[4] == 'W'))
-			return true;
-	}
-	return false;
+	return s != NULL && range_has_word(s, s + strlen(s), "passw", 5);
 }
 
 /*
@@ -5314,18 +5318,6 @@ is_quote_run(const char *p, const char *end, int n)
 		if (p[i] != '\'')
 			return false;
 	return true;
-}
-
-/* Case-insensitive search of "passw" in [p, end). */
-static bool
-range_has_password(const char *p, const char *end)
-{
-	for (; end - p >= 5; p++)
-	{
-		if (pg_strncasecmp(p, "passw", 5) == 0)
-			return true;
-	}
-	return false;
 }
 
 static char *
@@ -5530,24 +5522,21 @@ lex_string(char *p, char *end, int q, bool estr, bool mask, int depth)
 			continue;
 		}
 		if (is_quote_run(b, end, q))
-		{
-			if (!mask && estr)
-				mask_estr_body(body, b);
-			else if (!mask && depth < MASK_MAX_DEPTH
-				&& range_has_password(body, b))
-				mask_sql(body, b, 2 * q, depth + 1);
-			return b + q;
-		}
+			break;
 		if (mask)
 			*b = '.';
 		b++;
 	}
-	/* unterminated (for example truncated text): handled up to the end */
-	if (!mask && estr)
-		mask_estr_body(body, end);
-	else if (!mask && depth < MASK_MAX_DEPTH && range_has_password(body, end))
-		mask_sql(body, end, 2 * q, depth + 1);
-	return end;
+
+	/* b is on the closing quote, or at the end if the text is truncated */
+	if (!mask)
+	{
+		if (estr)
+			mask_estr_body(body, b);
+		else if (depth < MASK_MAX_DEPTH && range_has_word(body, b, "passw", 5))
+			mask_sql(body, b, 2 * q, depth + 1);
+	}
+	return (b < end) ? b + q : end;
 }
 
 /*
@@ -5567,7 +5556,7 @@ lex_dollar(char *p, char *end, int q, bool mask, int depth)
 	close = dollar_quote_end(body, end, p, taglen);
 	if (mask)
 		memset(body, '.', close - body);
-	else if (depth < MASK_MAX_DEPTH && range_has_password(body, close))
+	else if (depth < MASK_MAX_DEPTH && range_has_word(body, close, "passw", 5))
 		mask_sql(body, close, q, depth + 1);
 	return (close < end) ? close + taglen : end;
 }
@@ -5768,10 +5757,8 @@ mask_sql(char *p, char *end, int q, int depth)
 static void
 mask_passwords(char *s)
 {
-	if (s == NULL)
-		return;
-
-	mask_sql(s, s + strlen(s), 1, 0);
+	if (query_has_password(s))
+		mask_sql(s, s + strlen(s), 1, 0);
 }
 
 /*
@@ -5852,14 +5839,7 @@ mask_context(char *s)
 static bool
 calls_check_password(const char *s)
 {
-	if (s == NULL)
-		return false;
-	for (; *s; s++)
-	{
-		if (pg_strncasecmp(s, "pg_check_password", 17) == 0)
-			return true;
-	}
-	return false;
+	return s != NULL && range_has_word(s, s + strlen(s), "pg_check_password", 17);
 }
 
 /* Mask, in place, all the string literals found in 's'. */
@@ -5904,17 +5884,13 @@ fix_log(ErrorData *edata)
 			mask_literals(edata->context);
 		}
 
-		if (query_has_password(edata->message))
-			mask_passwords(edata->message);
-		if (query_has_password(edata->detail))
-			mask_passwords(edata->detail);
-		if (query_has_password(edata->detail_log))
-			mask_passwords(edata->detail_log);
+		mask_passwords(edata->message);
+		mask_passwords(edata->detail);
+		mask_passwords(edata->detail_log);
 		if (calls_check_password(edata->context))
 			mask_literals(edata->context);
 		mask_context(edata->context);
-		if (query_has_password(edata->internalquery))
-			mask_passwords(edata->internalquery);
+		mask_passwords(edata->internalquery);
 
 		/*
 		 * The "STATEMENT: ..." line attached to an error is printed by
