@@ -460,7 +460,7 @@ typedef struct pgafHashKey
 typedef struct pgafEntry
 {
 	pgafHashKey key;			/* hash key of entry - MUST BE FIRST */
-	float failure_count;
+	int failure_count;
 	TimestampTz banned_date;
 	TimestampTz last_failure;	/* used to evict an entry when the cache is full */
 } pgafEntry;
@@ -499,7 +499,6 @@ static inline int32 pgph_slot_of(const pgphEntry *entry);
 static int	pgph_tab_remove_role(const char *rolename);
 static pgphEntry *pgph_slurp_legacy(int32 *n_out);
 static pgphEntry *pgph_slurp_resized(int32 *n_out);
-static pgafEntry *pgaf_entry_alloc(pgafHashKey *key, float failure_count);
 static void credcheck_shmem_request(void);
 #if PG_VERSION_NUM >= 150000
 static void pghist_shmem_request(void);
@@ -530,9 +529,8 @@ static Size pgph_memsize(void);
 static void fix_log(ErrorData *edata);
 static Size pgaf_memsize(void);
 static void credcheck_max_auth_failure(Port *port, int status);
-static float get_auth_failure(const char *username, Oid userid, int status);
-static float save_auth_failure(Port *port, Oid userid);
-static void remove_auth_failure(const char *username, Oid userid);
+static int	pgaf_get_failures(Oid roleid);
+static int	save_auth_failure(Oid userid);
 static void pgaf_forget_role(Oid roleid);
 static void set_force_change_password(Oid databaseid, Oid roleid, char *valuestr);
 static void fc_xact_callback(XactEvent event, void *arg);
@@ -4927,7 +4925,7 @@ pgaf_entry_evict(void)
 	HASH_SEQ_STATUS hash_seq;
 	pgafEntry  *entry;
 	pgafHashKey victim;
-	float		victim_count = 0;
+	int			victim_count = 0;
 	TimestampTz victim_date = 0;
 	bool		found = false;
 
@@ -4955,41 +4953,62 @@ pgaf_entry_evict(void)
 	return true;
 }
 
+/*
+ * Count one more authentication failure for a role. Returns its entry, or NULL
+ * when the cache is full. The caller must hold pgaf->lock exclusively.
+ */
 static pgafEntry *
-pgaf_entry_alloc(pgafHashKey *key, float failure_count)
+pgaf_add_failure(Oid roleid)
 {
+	pgafHashKey key;
 	pgafEntry  *entry;
-	bool	found;
 
-	if (hash_get_num_entries(pgaf_hash) >= pgaf_max && !pgaf_entry_evict())
+	key.roleid = roleid;
+	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
+	if (entry == NULL)
 	{
-		ereport(LOG,
-				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("can not allocate enough memory for new entry in auth failure cache."),
-				 errhint("You should increase credcheck.auth_failure_cache_size.")));
-		return NULL;
+		if (hash_get_num_entries(pgaf_hash) >= pgaf_max && !pgaf_entry_evict())
+		{
+			ereport(LOG,
+					(errcode(ERRCODE_OUT_OF_MEMORY),
+					 errmsg("can not allocate enough memory for new entry in auth failure cache."),
+					 errhint("You should increase credcheck.auth_failure_cache_size.")));
+			return NULL;
+		}
+		entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_ENTER, NULL);
+		/* dynahash does not zero reused slots */
+		entry->failure_count = 0;
 	}
 
-	/* Find or create an entry with desired hash code */
-	entry = (pgafEntry *) hash_search(pgaf_hash, key, HASH_ENTER, &found);
+	entry->failure_count++;
+	entry->last_failure = GetCurrentTimestamp();
+	entry->banned_date = (entry->failure_count >= fail_max) ? entry->last_failure : 0;
 
-	/* New entry */
-	if (!found)
-	{
-		/*
-		 * Always initialize banned_date: dynahash does not zero reused slots,
-		 * so a sub-threshold entry could otherwise inherit a stale timestamp
-		 * from a previously banned role and show up wrongly in pg_banned_role.
-		 */
-		entry->failure_count = failure_count;
-		entry->last_failure = GetCurrentTimestamp();
-		if (failure_count >= fail_max)
-			entry->banned_date = GetCurrentTimestamp();
-		else
-			entry->banned_date = 0;
-	}
+	elog(DEBUG1, "auth failure count of role %u is now %d", roleid, entry->failure_count);
 
 	return entry;
+}
+
+/* Number of authentication failures recorded for a role. */
+static int
+pgaf_get_failures(Oid roleid)
+{
+	pgafHashKey key;
+	pgafEntry  *entry;
+	int			count = 0;
+
+	/* Safety check... */
+	if (!pgaf || !pgaf_hash)
+		return 0;
+
+	key.roleid = roleid;
+	LWLockAcquire(pgaf->lock, LW_SHARED);
+	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
+	if (entry != NULL)
+		count = entry->failure_count;
+	LWLockRelease(pgaf->lock);
+
+	return count;
 }
 
 
@@ -5967,11 +5986,14 @@ credcheck_max_auth_failure(Port *port, int status)
 
 		if (userOid != InvalidOid)
 		{
-			float fail_num = get_auth_failure(port->user_name, userOid, status);
+			int			fail_num = pgaf_get_failures(userOid);
+
+			elog(DEBUG1, "Auth failure count for user %s is %d, fired by status: %d",
+				 port->user_name, fail_num, status);
 
 			/* register the auth failure if we not reach allowed max failure */
 			if (status == STATUS_ERROR && fail_num <= fail_max)
-				fail_num = save_auth_failure(port, userOid);
+				fail_num = save_auth_failure(userOid);
 
 			/* reject, this account has been banned */
 			if (fail_num >= fail_max)
@@ -5980,15 +6002,15 @@ credcheck_max_auth_failure(Port *port, int status)
 				 * if superuser have been banned, restore the access if requested
 				 * through credcheck.reset_superuser and a configuration reload
 				 */
-				if (reset_superuser && userOid == 10)
-					remove_auth_failure(port->user_name, userOid);
+				if (reset_superuser && userOid == BOOTSTRAP_SUPERUSERID)
+					pgaf_forget_role(userOid);
 				else
 					ereport(FATAL, (errmsg("rejecting connection, user '%s' has been banned", port->user_name)));
 			}
 
 			/* connection is ok and we have not reach the failure limit, let's reset the counter */
-			if (status == STATUS_OK  && fail_num < fail_max)
-				remove_auth_failure(port->user_name, userOid);
+			else if (status == STATUS_OK)
+				pgaf_forget_role(userOid);
 		}
 	}
 
@@ -6001,120 +6023,34 @@ credcheck_max_auth_failure(Port *port, int status)
 
 }
 
-static float
-get_auth_failure(const char *username, Oid userid, int status)
+/*
+ * Record a failure seen by the ClientAuthentication hook and return the number
+ * of failures of the role. It is counted as the first one when the cache is
+ * full.
+ */
+static int
+save_auth_failure(Oid userid)
 {
-	pgafHashKey key;
 	pgafEntry  *entry;
-	float fail_cnt = 0;
-
-	Assert(username != NULL);
-
-	if (fail_max == 0)
-		return 0;
+	int			fail_cnt = 1;
 
 	/* Safety check... */
 	if (!pgaf || !pgaf_hash)
 		return 0;
 
-	/* Set up key for hashtable search */
-	key.roleid = userid ;
-
-	/* Lookup the hash table entry with exclusive lock. */
 	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
-
-	/* Create new entry, if not present */
-	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
-	if (entry)
+	entry = pgaf_add_failure(userid);
+	if (entry != NULL)
 		fail_cnt = entry->failure_count;
-
-	elog(DEBUG1, "Auth failure count for user %s is %f, fired by status: %d", username, fail_cnt, status);
-
 	LWLockRelease(pgaf->lock);
 
 	return fail_cnt;
-}
-
-static float
-save_auth_failure(Port *port, Oid userid)
-{
-	pgafHashKey key;
-	pgafEntry  *entry;
-	float fail_cnt = 1;
-
-	/*
-	if (port->ssl_in_use)
-		fail_cnt = 0.5;
-	*/
-
-	Assert(port->user_name != NULL);
-
-	if (fail_max == 0)
-		return 0;
-
-	/* Safety check... */
-	if (!pgaf || !pgaf_hash)
-		return 0;
-
-	/* Set up key for hashtable search */
-	key.roleid = userid ;
-
-	/* Lookup the hash table entry with exclusive lock. */
-	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
-
-	/* Create new entry, if not present */
-	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
-	if (entry)
-	{
-		/*
-		if (port->ssl_in_use)
-			fail_cnt = entry->failure_count + 0.5;
-		else
-		*/
-			fail_cnt = entry->failure_count + 1;
-
-		elog(DEBUG1, "Remove entry in auth failure hash table for user %s", port->user_name);
-		hash_search(pgaf_hash, &entry->key, HASH_REMOVE, NULL);
-	}
-	elog(DEBUG1, "Add new entry in auth failure hash table for user %s (%d, %f)", port->user_name, userid, fail_cnt);
-
-	/* OK to create a new hashtable entry */
-	entry = pgaf_entry_alloc(&key, fail_cnt);
-
-	LWLockRelease(pgaf->lock);
-
-	return fail_cnt;
-}
-
-static void
-remove_auth_failure(const char *username, Oid userid)
-{
-	pgafHashKey key;
-
-	Assert(username != NULL);
-
-	if (fail_max == 0)
-		return;
-
-	/* Safety check... */
-	if (!pgaf || !pgaf_hash)
-		return;
-
-	/* Set up key for hashtable search */
-	key.roleid = userid;
-
-	/* Lookup the hash table entry with exclusive lock. */
-	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
-
-	elog(DEBUG1, "Remove entry in auth failure hash table for user %s", username);
-	hash_search(pgaf_hash, &key, HASH_REMOVE, NULL);
-
-	LWLockRelease(pgaf->lock);
 }
 
 /*
- * Remove a dropped role from the auth failure cache, whatever the settings are.
- * Called once the transaction is committed: must not raise an error.
+ * Remove a role from the auth failure cache, whatever the settings are: after
+ * a successful login or once it is dropped. In this case it is called once the
+ * transaction is committed: must not raise an error.
  */
 static void
 pgaf_forget_role(Oid roleid)
@@ -6157,13 +6093,11 @@ PG_FUNCTION_INFO_V1(credcheck_record_auth_failure);
 Datum
 credcheck_record_auth_failure(PG_FUNCTION_ARGS)
 {
-	char	*username;
-	Oid	 userid;
+	char	   *username = NameStr(*(PG_GETARG_NAME(0)));
+	Oid			userid;
 	pgafHashKey key;
 	pgafEntry  *entry;
-	float	fail_cnt = 1;
-
-	username = NameStr(*(PG_GETARG_NAME(0)));
+	int			fail_cnt;
 
 	/* Feature disabled or shared state not ready: nothing to record. */
 	if (fail_max == 0 || !pgaf || !pgaf_hash)
@@ -6182,37 +6116,20 @@ credcheck_record_auth_failure(PG_FUNCTION_ARGS)
 
 	LWLockAcquire(pgaf->lock, LW_EXCLUSIVE);
 
+	/* Already banned: do not keep incrementing past the threshold. */
 	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
-	if (entry)
-	{
-		/*
-		* Already banned: do not keep incrementing past the threshold, exactly
-		* as the hook rejects further attempts before counting them.
-		*/
-		if (entry->failure_count >= fail_max)
-		{
-			fail_cnt = entry->failure_count;
-			LWLockRelease(pgaf->lock);
-			PG_RETURN_INT32((int) fail_cnt);
-		}
+	if (entry == NULL || entry->failure_count < fail_max)
+		entry = pgaf_add_failure(userid);
 
-		fail_cnt = entry->failure_count + 1;
-		hash_search(pgaf_hash, &entry->key, HASH_REMOVE, NULL);
-	}
-
-	/* (Re)create the entry; pgaf_entry_alloc arms banned_date at the threshold. */
-	entry = pgaf_entry_alloc(&key, fail_cnt);
+	/*
+	 * When the cache is full (credcheck.auth_failure_cache_size) the failure
+	 * is not recorded: do not report a count the ban logic will never see.
+	 */
+	fail_cnt = (entry != NULL) ? entry->failure_count : 0;
 
 	LWLockRelease(pgaf->lock);
 
-	/*
-	 * The cache is full (credcheck.auth_failure_cache_size): the failure was
-	 * not recorded, so do not report a count the ban logic will never see.
-	 */
-	if (entry == NULL)
-		PG_RETURN_INT32(0);
-
-	PG_RETURN_INT32((int) fail_cnt);
+	PG_RETURN_INT32(fail_cnt);
 }
 
 PG_FUNCTION_INFO_V1(credcheck_is_banned);
@@ -6228,15 +6145,10 @@ PG_FUNCTION_INFO_V1(credcheck_is_banned);
 Datum
 credcheck_is_banned(PG_FUNCTION_ARGS)
 {
-	char	*username;
-	Oid	 userid;
-	pgafHashKey key;
-	pgafEntry  *entry;
-	bool	banned = false;
+	char	   *username = NameStr(*(PG_GETARG_NAME(0)));
+	Oid			userid;
 
-	username = NameStr(*(PG_GETARG_NAME(0)));
-
-	if (fail_max == 0 || !pgaf || !pgaf_hash)
+	if (fail_max == 0)
 		PG_RETURN_BOOL(false);
 
 	/*
@@ -6259,21 +6171,13 @@ credcheck_is_banned(PG_FUNCTION_ARGS)
 	if (reset_superuser && userid == BOOTSTRAP_SUPERUSERID)
 		PG_RETURN_BOOL(false);
 
-	key.roleid = userid;
-
-	LWLockAcquire(pgaf->lock, LW_SHARED);
-	entry = (pgafEntry *) hash_search(pgaf_hash, &key, HASH_FIND, NULL);
 	/*
-	* A role is banned once its failure count reaches the threshold -- the same
-	* condition the ClientAuthentication hook uses to reject a connection. We do
-	* not test banned_date here because it is only meaningful at/after the
-	* threshold.
-	*/
-	if (entry && entry->failure_count >= fail_max)
-		banned = true;
-	LWLockRelease(pgaf->lock);
-
-	PG_RETURN_BOOL(banned);
+	 * A role is banned once its failure count reaches the threshold -- the same
+	 * condition the ClientAuthentication hook uses to reject a connection. We do
+	 * not test banned_date here because it is only meaningful at/after the
+	 * threshold.
+	 */
+	PG_RETURN_BOOL(pgaf_get_failures(userid) >= fail_max);
 }
 
 
@@ -6370,7 +6274,7 @@ pg_banned_role(PG_FUNCTION_ARGS)
 		memset(nulls, 0, sizeof(nulls));
 
 		values[i++] = ObjectIdGetDatum(entry->key.roleid);
-		values[i++] = Int32GetDatum((int32) entry->failure_count);
+		values[i++] = Int32GetDatum(entry->failure_count);
 		if (entry->banned_date)
 			values[i++] = TimestampTzGetDatum(entry->banned_date);
 		else
