@@ -40,9 +40,7 @@ This extension provides all the checks as configurable parameters. The default c
 
 ### [Installation](#installation)
 
-To install the credcheck extension you need a PostgreSQL version upper than 10
-but if you want to use the Password Reuse Policy feature the minimum version
-required is 12.
+To install the credcheck extension you need PostgreSQL 12 or above.
 
 This extension must be compiled with pgxs, so the `pg_config` tool must be
 available from your PATH environment variable.

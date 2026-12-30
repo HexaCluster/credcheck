@@ -54,25 +54,10 @@
 #include "access/hash.h"
 #endif
 
-/*
- * Compatibility with older PostgreSQL versions: pg_write_barrier() only
- * exists since PostgreSQL 14, and palloc_extended()/MemoryContextAllocExtended()
- * with MCXT_ALLOC_NO_OOM too. Without these fallbacks the
- * library does not load (undefined symbol) or does not compile on PG 12/13.
- */
-#if PG_VERSION_NUM < 140000 && !defined(MCXT_ALLOC_NO_OOM)
-#define MCXT_ALLOC_NO_OOM 0
-#define palloc_extended(size, flags) palloc(size)
-#define MemoryContextAllocExtended(cxt, size, flags) MemoryContextAlloc(cxt, size)
-#endif
-#ifndef pg_write_barrier
-#define pg_write_barrier() pg_compiler_barrier()
-#endif
 #include "common/sha2.h"
 #include "executor/spi.h"
 #include "libpq/auth.h"
 #include "libpq/crypt.h"
-#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
 #include "nodes/pg_list.h"
@@ -162,8 +147,6 @@ guc_malloc(int elevel, size_t size)
 }
 #endif
 
-/* Default passord encryption */
-#define Password_encryption = PASSWORD_TYPE_SCRAM_SHA_256;
 /* Name of external file to store password history in the PGDATA */
 #define PGPH_DUMP_FILE_OLD  "global/pg_password_history"
 #define PGPH_DUMP_FILE  "pg_password_history"
@@ -351,13 +334,7 @@ static RmgrData credcheck_rmgr = {
 static bool no_password_logging    = true;
 
 #if PG_VERSION_NUM < 120000
-#define table_open(r,l)	 heap_open(r,l)
-#define table_openrv(r,l)	heap_openrv(r,l)
-#define table_close(r,l)	heap_close(r,l)
-#endif
-
-#if PG_VERSION_NUM < 100000
-#error Minimum version of PostgreSQL required is 10
+#error Minimum version of PostgreSQL required is 12
 #endif
 
 /* Define ProcessUtility hook proto/parameters following the PostgreSQL version */
@@ -437,7 +414,6 @@ typedef struct PgphSlot
 typedef struct pgphSharedState
 {
 	LWLock     *lock;		   /* protects hashtable search/modification */
-	int	    num_entries;	    /* number of entries in the password history */
 } pgphSharedState;
 
 
@@ -490,7 +466,6 @@ typedef struct pgafEntry
 typedef struct pgafSharedState
 {
 	LWLock     *lock;		   /* protects hashtable search/modification */
-	int	    num_entries;	    /* number of entries in the auth failure history */
 } pgafSharedState;
 
 static pgafSharedState *pgaf = NULL;
@@ -499,7 +474,6 @@ static HTAB *pgaf_hash = NULL;
 
 /* Functions */
 extern void _PG_init(void);
-extern void _PG_fini(void);
 static void cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO);
 static void cc_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
@@ -543,21 +517,15 @@ static void lastlog_msync(int flags);
 PGDLLEXPORT void lastlog_bgworker_main(Datum main_arg);
 static void lastlog_bgworker_shutdown(int code, Datum arg);
 extern PGDLLEXPORT Datum credcheck_lastlog(PG_FUNCTION_ARGS);
-#if PG_VERSION_NUM >= 120000
 static int  entry_cmp(const void *lhs, const void *rhs);
-#endif
 static Size pgph_memsize(void);
-static void pg_password_history_internal(FunctionCallInfo fcinfo);
 static void fix_log(ErrorData *edata);
 static Size pgaf_memsize(void);
 static void credcheck_max_auth_failure(Port *port, int status);
 static float get_auth_failure(const char *username, Oid userid, int status);
 static float save_auth_failure(Port *port, Oid userid);
 static void remove_auth_failure(const char *username, Oid userid);
-#if PG_VERSION_NUM >= 120000
 static void pgaf_forget_role(Oid roleid);
-#endif
-static void pg_banned_role_internal(FunctionCallInfo fcinfo);
 static void set_force_change_password(Oid databaseid, Oid roleid, char *valuestr);
 static void fc_xact_callback(XactEvent event, void *arg);
 static void fc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
@@ -636,7 +604,6 @@ static bool superuser_nocheck = false;
 /* true while a statement exempted by superuser_nocheck is executed */
 static bool nocheck_running = false;
 
-#if PG_VERSION_NUM >= 120000
 /*
  password_reuse_history:
 	number of distinct passwords set before a password can be reused.
@@ -646,11 +613,10 @@ static bool nocheck_running = false;
 static int password_reuse_history = 0;
 static int password_reuse_interval = 0;
 
-char *str_to_sha256(const char *str, const char *salt);
-#endif
+static char *str_to_sha256(const char *password, const char *salt);
 
-bool check_whitelist(char **newval, void **extra, GucSource source);
-bool is_in_whitelist(char *username, char *whitelist);
+static bool check_whitelist(char **newval, void **extra, GucSource source);
+static bool is_in_whitelist(char *username, char *whitelist);
 static bool check_login_denied_hours(char **newval, void **extra, GucSource source);
 static void assign_login_denied_hours(const char *newval, void *extra);
 static bool check_login_denied_days(char **newval, void **extra, GucSource source);
@@ -912,7 +878,7 @@ username_check(const char *username, const char *password)
 }
 
 /* We just check that the list is valid, no username existing check */
-bool
+static bool
 check_whitelist(char **newval, void **extra, GucSource source)
 {
 	char	*rawstring;
@@ -937,7 +903,7 @@ check_whitelist(char **newval, void **extra, GucSource source)
 }
 
 /* check if the username is in the whitelist */
-bool
+static bool
 is_in_whitelist(char *username, char *whitelist)
 {
 	char	*rawstring;
@@ -961,9 +927,6 @@ is_in_whitelist(char *username, char *whitelist)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				errmsg("username list is invalid: %s", whitelist)));
-		list_free(elemlist);
-		pfree(rawstring);
-		return false;
 	}
 
 	foreach(l, elemlist)
@@ -1453,7 +1416,7 @@ username_guc(void)
 
 	DefineCustomStringVariable(
 				"credcheck.username_contain",
-				gettext_noop("password should contain these characters"), NULL,
+				gettext_noop("username should contain these characters"), NULL,
 				&username_contain, "", PGC_SUSET, 0, NULL, NULL, NULL);
 }
 
@@ -1510,7 +1473,6 @@ password_guc(void)
 				gettext_noop("password should contain these characters"), NULL,
 				&password_contain, "", PGC_SUSET, 0, NULL, NULL, NULL);
 
-#if PG_VERSION_NUM >= 120000
 	DefineCustomIntVariable("credcheck.password_reuse_history",
 				gettext_noop("minimum number of password changes before permitting reuse"),
 				NULL, &password_reuse_history, 0, 0, 100,
@@ -1520,7 +1482,6 @@ password_guc(void)
 				gettext_noop("minimum number of days elapsed before permitting reuse"),
 				NULL, &password_reuse_interval, 0, 0, 730, /* max 2 years */
 				PGC_SUSET, 0, NULL, NULL, NULL);
-#endif
 
 	DefineCustomIntVariable("credcheck.password_valid_until",
 				gettext_noop("force use of VALID UNTIL clause in CREATE ROLE statement"
@@ -1873,7 +1834,6 @@ credcheck_rmgr_identify(uint8 info)
 }
 #endif		/* PG_VERSION_NUM >= 150000 */
 
-#if PG_VERSION_NUM >= 120000
 
 static void
 rename_user_in_history(const char *username, const char *newname)
@@ -1936,7 +1896,6 @@ rename_user_in_history(const char *username, const char *newname)
 /*
  * qsort comparator for sorting into increasing usage order
  */
-#if PG_VERSION_NUM >= 120000
 static int
 entry_cmp(const void *lhs, const void *rhs)
 {
@@ -1950,7 +1909,6 @@ entry_cmp(const void *lhs, const void *rhs)
 	else
 		return 0;
 }
-#endif
 
 
 static void
@@ -2683,7 +2641,6 @@ ph_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		MemoryContextSwitchTo(oldcxt);
 	}
 }
-#endif
 
 /* Return the number of days between current timestamp and the date given as parameter */
 static int
@@ -3761,11 +3718,9 @@ _PG_init(void)
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = cc_ProcessUtility;
 
-#if PG_VERSION_NUM >= 120000
 	/* apply or discard the password history changes at transaction end */
 	RegisterXactCallback(ph_xact_callback, NULL);
 	RegisterSubXactCallback(ph_subxact_callback, NULL);
-#endif
 	/* lift a forced password change when the change is committed */
 	RegisterXactCallback(fc_xact_callback, NULL);
 	RegisterSubXactCallback(fc_subxact_callback, NULL);
@@ -3791,24 +3746,6 @@ _PG_init(void)
 	object_access_hook = cc_object_access;
 }
 
-void
-_PG_fini(void)
-{
-	/* Uninstall hooks */
-	check_password_hook = prev_check_password_hook;
-	ProcessUtility_hook = prev_ProcessUtility;
-	emit_log_hook = prev_log_hook;
-#if PG_VERSION_NUM >= 120000
-	UnregisterXactCallback(ph_xact_callback, NULL);
-	UnregisterSubXactCallback(ph_subxact_callback, NULL);
-#endif
-#if PG_VERSION_NUM >= 150000
-	shmem_request_hook = prev_shmem_request_hook;
-#endif
-	shmem_startup_hook = prev_shmem_startup_hook;
-	ClientAuthentication_hook = prev_ClientAuthentication;
-	object_access_hook = prev_object_access_hook;
-}
 
 /*
  * When a role must change its password first, we only want to allow the
@@ -4075,11 +4012,9 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			PG_END_TRY();
 			nocheck_running = save_nocheck;
 
-#if PG_VERSION_NUM >= 120000
 			/* the password history must follow the role in all cases */
 			if (role_change != NULL)
 				ph_queue_role_change(role_change, drop_oids);
-#endif
 			return;
 		}
 
@@ -4232,7 +4167,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("the new password must be different from the current one."))));
 
-#if PG_VERSION_NUM >= 120000
 				/* check the password set */
 				if (dpassword && dpassword->arg)
 				{
@@ -4254,7 +4188,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					hist_save_password = pstrdup(strVal(dpassword->arg));
 					hist_save_target = target;
 				}
-#endif
 				/*
 				 * when the user change his password, automatically set the valid until
 				 * date to now() + password_valid_until days if password_valid_until is set.
@@ -4318,10 +4251,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				if (dvalidUntil && dvalidUntil->arg && !skip_valid_policy)
 				{
 					int valid_max = check_valid_until(strVal(dvalidUntil->arg));
-					if (password_valid_until > 0 && valid_max < password_valid_until)
-						ereport(ERROR,
-							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-								errmsg(gettext_noop("the VALID UNTIL option must have a date beyond %d days"), password_valid_until)));
 					if (password_valid_max > 0 && valid_max > password_valid_max)
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -4383,14 +4312,12 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 						dvalidUntil = defel;
 					}
 				}
-#if PG_VERSION_NUM >= 120000
 				if (dpassword && dpassword->arg)
 				{
 					/* checked and saved into the history on success */
 					hist_save_user = pstrdup(stmt->role);
 					hist_save_password = pstrdup(strVal(dpassword->arg));
 				}
-#endif
 				/*
 				 * At user creation automatically set the valid until date to
 				 * now() + create_valid days if a create-time window is set
@@ -4486,7 +4413,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	 * The statement succeeded, queue the history changes: they are applied
 	 * when the transaction commits.
 	 */
-#if PG_VERSION_NUM >= 120000
 	/*
 	 * The reuse policy is only checked now that PostgreSQL has accepted the
 	 * statement, the error cancels it. Before, a user without privilege on the
@@ -4515,7 +4441,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	/* rename or remove the roles in the history once it is done */
 	if (role_change != NULL)
 		ph_queue_role_change(role_change, drop_oids);
-#endif
 	if (force_reset_roleid != InvalidOid)
 	{
 		/* RESET the role setting, valuestr = NULL */
@@ -4548,9 +4473,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	elog(DEBUG1, "End cc_ProcessUtility()");
 }
 
-#if PG_VERSION_NUM >= 120000
 #if PG_VERSION_NUM >= 140000
-char *
+static char *
 str_to_sha256(const char *password, const char *salt)
 {
 	int	  password_len = strlen(password);
@@ -4560,18 +4484,14 @@ str_to_sha256(const char *password, const char *salt)
 	pg_hmac_ctx *hmac_ctx = pg_hmac_create(PG_SHA256);
 
 	if (hmac_ctx == NULL)
-	{
-		pfree(result);
-		elog(ERROR, gettext_noop("credcheck could not initialize checksum context"));
-	}
+		elog(ERROR, "credcheck could not initialize checksum context");
 
 	if (pg_hmac_init(hmac_ctx, (uint8 *) password, password_len) < 0 ||
 			pg_hmac_update(hmac_ctx, (uint8 *) salt, saltlen) < 0 ||
 			pg_hmac_final(hmac_ctx, checksumbuf, sizeof(checksumbuf)) < 0)
 	{
-		pfree(result);
 		pg_hmac_free(hmac_ctx);
-		elog(ERROR, gettext_noop("credcheck could not initialize checksum"));
+		elog(ERROR, "credcheck could not initialize checksum");
 	}
 	hex_encode((char *) checksumbuf, sizeof checksumbuf, result);
 	result[PG_SHA256_DIGEST_STRING_LENGTH - 1] = '\0';
@@ -4581,7 +4501,7 @@ str_to_sha256(const char *password, const char *salt)
 	return result;
 }
 #else
-char *
+static char *
 str_to_sha256(const char *password, const char *salt)
 {
 	int	  password_len = strlen(password);
@@ -4597,7 +4517,6 @@ str_to_sha256(const char *password, const char *salt)
 
 	return result;
 }
-#endif
 #endif
 
 /****
@@ -4712,7 +4631,6 @@ pgph_tab_init(void)
 }
 
 static inline uint32 pgph_bucket_of(pgphHashKey *key);
-static pgphEntry *pgph_tab_find(pgphHashKey *key);
 
 /*
  * Rebuild the buckets and the free list from the content of the slots. The
@@ -5442,15 +5360,6 @@ PG_FUNCTION_INFO_V1(pg_password_history);
 Datum
 pg_password_history(PG_FUNCTION_ARGS)
 {
-	pg_password_history_internal(fcinfo);
-
-	return (Datum) 0;
-}
-
-/* Common code for all versions of pg_password_history() */
-static void
-pg_password_history_internal(FunctionCallInfo fcinfo)
-{
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *tupstore;
@@ -5532,6 +5441,8 @@ pg_password_history_internal(FunctionCallInfo fcinfo)
 
 	/* clean up and return the tuplestore */
 	LWLockRelease(pgph->lock);
+
+	return (Datum) 0;
 }
 
 PG_FUNCTION_INFO_V1(pg_password_history_timestamp);
@@ -6510,7 +6421,6 @@ remove_auth_failure(const char *username, Oid userid)
 	LWLockRelease(pgaf->lock);
 }
 
-#if PG_VERSION_NUM >= 120000
 /*
  * Remove a dropped role from the auth failure cache, whatever the settings are.
  * Called once the transaction is committed: must not raise an error.
@@ -6528,7 +6438,6 @@ pgaf_forget_role(Oid roleid)
 	hash_search(pgaf_hash, &key, HASH_REMOVE, NULL);
 	LWLockRelease(pgaf->lock);
 }
-#endif
 
 PG_FUNCTION_INFO_V1(credcheck_record_auth_failure);
 
@@ -6737,15 +6646,6 @@ PG_FUNCTION_INFO_V1(pg_banned_role);
 Datum
 pg_banned_role(PG_FUNCTION_ARGS)
 {
-	pg_banned_role_internal(fcinfo);
-
-	return (Datum) 0;
-}
-
-/* Common code for all versions of pg_banned_role() */
-static void
-pg_banned_role_internal(FunctionCallInfo fcinfo)
-{
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *tupstore;
@@ -6806,11 +6706,7 @@ pg_banned_role_internal(FunctionCallInfo fcinfo)
 		memset(nulls, 0, sizeof(nulls));
 
 		values[i++] = ObjectIdGetDatum(entry->key.roleid);
-#if PG_VERSION_NUM >= 190000
-		values[i++] = UInt8GetDatum(entry->failure_count);
-#else
-		values[i++] = Int8GetDatum(entry->failure_count);
-#endif
+		values[i++] = Int32GetDatum((int32) entry->failure_count);
 		if (entry->banned_date)
 			values[i++] = TimestampTzGetDatum(entry->banned_date);
 		else
@@ -6821,6 +6717,8 @@ pg_banned_role_internal(FunctionCallInfo fcinfo)
 
 	/* clean up and return the tuplestore */
 	LWLockRelease(pgaf->lock);
+
+	return (Datum) 0;
 }
 
 /*
