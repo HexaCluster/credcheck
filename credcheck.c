@@ -500,6 +500,7 @@ static int	pgph_tab_remove_role(const char *rolename);
 static pgphEntry *pgph_slurp_legacy(int32 *n_out);
 static pgphEntry *pgph_slurp_resized(int32 *n_out);
 static pgafEntry *pgaf_entry_alloc(pgafHashKey *key, float failure_count);
+static void credcheck_shmem_request(void);
 #if PG_VERSION_NUM >= 150000
 static void pghist_shmem_request(void);
 #endif
@@ -1814,6 +1815,13 @@ typedef struct PhLocalEntry
 	bool		used;
 } PhLocalEntry;
 
+/* Number of whole days elapsed from 'start' to 'end', negative if it is before */
+static int
+days_between(TimestampTz start, TimestampTz end)
+{
+	return (int) (((float8) (end - start)) / 1000000.0 / 86400);
+}
+
 /*
  * Decide which entries of a role must be removed before a new password is
  * added: the oldest entries beyond credcheck.password_reuse_history, except
@@ -1833,15 +1841,8 @@ ph_trim_select(const TimestampTz *dates, int n, int reuse_history,
 		remove[i] = false;
 
 		/* if we have a retention delay keep the entries that have not expired */
-		if (reuse_interval > 0)
-		{
-			float8		age;
-
-			age = ((float8) (now - dates[i])) / 1000000.0;	/* in seconds */
-			age /= 86400;	/* in days */
-			if (reuse_interval >= (int) age)
-				keep = true;
-		}
+		if (reuse_interval > 0 && reuse_interval >= days_between(dates[i], now))
+			keep = true;
 
 		/* remove the entries that exceed the history size */
 		if (!keep && (n - i) >= reuse_history)
@@ -2335,17 +2336,11 @@ check_password_reuse(const char *username, Oid roleid, const char *password)
 		found = true;
 
 		/* an entry older than the reuse interval does not count */
-		if (password_reuse_interval > 0)
+		if (password_reuse_interval > 0 &&
+			password_reuse_interval < days_between(local[i].date, GetCurrentTimestamp()))
 		{
-			float8		age;
-
-			age = ((float8) (GetCurrentTimestamp() - local[i].date)) / 1000000.0;
-			age /= 86400;
-			if (password_reuse_interval < (int) age)
-			{
-				elog(DEBUG1, "this history entry has expired");
-				found = false;
-			}
+			elog(DEBUG1, "this history entry has expired");
+			found = false;
 		}
 	}
 	pfree(local);
@@ -2438,33 +2433,105 @@ ph_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 
 /* Return the number of days between current timestamp and the date given as parameter */
 static int
-check_valid_until(char *valid_until_date)
+check_valid_until(const char *valid_until_date)
 {
-	int days = 0;
+	Datum		valid_date;
+	int			days;
 
 	elog(DEBUG1, "option VALID UNTIL date: %s", valid_until_date);
 
-	if (valid_until_date)
-	{
-		Datum	   validUntil_datum;
-		TimestampTz	dt_now = GetCurrentTimestamp();
-		TimestampTz	valid_date;
-		float8	  result;
+	valid_date = DirectFunctionCall3(timestamptz_in,
+									 CStringGetDatum(valid_until_date),
+									 ObjectIdGetDatum(InvalidOid),
+									 Int32GetDatum(-1));
+	days = days_between(GetCurrentTimestamp(), DatumGetTimestampTz(valid_date));
 
-		validUntil_datum = DirectFunctionCall3(timestamptz_in,
-									CStringGetDatum(valid_until_date),
-									ObjectIdGetDatum(InvalidOid),
-									Int32GetDatum(-1));
-		valid_date = DatumGetTimestampTz(validUntil_datum);
-
-		result = ((float8) (valid_date - dt_now)) / 1000000.0; /* in seconds */
-		result /= 86400; /* in days */
-		days = (int) result;
-
-		elog(DEBUG1, "option VALID UNTIL in days: %d", days);
-	}
+	elog(DEBUG1, "option VALID UNTIL in days: %d", days);
 
 	return days;
+}
+
+/*
+ * Return a VALID UNTIL option set to now() + 'days' days, for the statements
+ * that do not have one.
+ */
+static DefElem *
+make_valid_until(int days)
+{
+	struct pg_tm tt,
+			   *tm = &tt;
+	fsec_t		fsec;
+	int			julian;
+	int			tz;
+
+	if (timestamp2tm(GetCurrentTimestamp(), &tz, tm, &fsec, NULL, session_timezone) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+				 errmsg("timestamp out of range")));
+
+	/* Add the days by converting to and from Julian. */
+	julian = date2j(tm->tm_year, tm->tm_mon, tm->tm_mday);
+	if (pg_add_s32_overflow(julian, days + 1, &julian) || julian < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+				 errmsg("timestamp out of range")));
+	j2date(julian, &tm->tm_year, &tm->tm_mon, &tm->tm_mday);
+
+	return makeDefElem("validUntil",
+					   (Node *) makeString(psprintf("%d-%d-%d", tm->tm_year,
+													tm->tm_mon, tm->tm_mday)),
+					   -1);
+}
+
+/*
+ * Extract the PASSWORD and VALID UNTIL options of a CREATE ROLE or ALTER ROLE
+ * statement, NULL when they are not present. Returns true if there are other
+ * options (SUPERUSER, CREATEROLE, ...).
+ */
+static bool
+get_role_options(List *options, DefElem **password, DefElem **valid_until)
+{
+	ListCell   *lc;
+	bool		others = false;
+
+	*password = NULL;
+	*valid_until = NULL;
+
+	foreach(lc, options)
+	{
+		DefElem    *defel = (DefElem *) lfirst(lc);
+
+		if (strcmp(defel->defname, "password") == 0)
+			*password = defel;
+		else if (strcmp(defel->defname, "validUntil") == 0)
+			*valid_until = defel;
+		else
+			others = true;
+	}
+	return others;
+}
+
+/* Error raised for all that a role can not do before changing its password */
+static void
+must_change_password_error(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+			 errmsg("you must change your password first.")));
+}
+
+/*
+ * Run what follows with the privileges of the bootstrap superuser. The caller
+ * restores the previous user with SetUserIdAndSecContext(), it is also done
+ * when the transaction is aborted by an error.
+ */
+static void
+become_superuser(Oid *save_userid, int *save_sec_context)
+{
+	GetUserIdAndSecContext(save_userid, save_sec_context);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, *save_sec_context
+						   | SECURITY_LOCAL_USERID_CHANGE
+						   | SECURITY_RESTRICTED_OPERATION);
 }
 
 static void
@@ -2522,6 +2589,122 @@ check_password(const char *username, const char *password,
 
 /*
  * ===========================================================================
+ * Memory-mapped files, used by the password history and by lastlog
+ * ===========================================================================
+ */
+
+/*
+ * Map a file, creating and sizing it if necessary. Runs in every process that
+ * executes the shmem startup hook; the mapping is process-local. 'what'
+ * describes the file in the error messages.
+ */
+static char *
+cc_map_file(const char *path, Size size, const char *what)
+{
+#ifndef WIN32
+	int			fd;
+	char	   *base;
+
+	fd = BasicOpenFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	if (fd < 0)
+		ereport(FATAL,
+				(errcode_for_file_access(),
+				 errmsg("could not open %s file \"%s\": %m", what, path)));
+
+	if (ftruncate(fd, (off_t) size) != 0)
+	{
+		int			save_errno = errno;
+
+		close(fd);
+		errno = save_errno;
+		ereport(FATAL,
+				(errcode_for_file_access(),
+				 errmsg("could not size %s file \"%s\": %m", what, path)));
+	}
+
+	base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (base == MAP_FAILED)
+		ereport(FATAL,
+				(errcode_for_file_access(),
+				 errmsg("could not mmap %s file \"%s\": %m", what, path)));
+	close(fd);					/* the mapping outlives the fd */
+
+	return base;
+#else
+	/*
+	 * Windows path: must be implemented with CreateFileMapping /
+	 * MapViewOfFile on a real file handle (not the paging file).  Left as a
+	 * follow-up; mmap-based persistence is currently POSIX-only.
+	 */
+	ereport(FATAL,
+			(errmsg("the credcheck %s file is not yet supported on Windows", what)));
+	return NULL;				/* keep compiler quiet */
+#endif
+}
+
+/*
+ * Release the mapping of a file, if any. It is not released with the shared
+ * memory: without this there is one more after each crash of a backend (issue
+ * #114).
+ */
+static void
+cc_unmap_file(char *base, Size size)
+{
+#ifndef WIN32
+	if (base != NULL && size > 0)
+		(void) munmap(base, size);
+#endif
+}
+
+/* Flush a mapping to disk. */
+static void
+cc_sync_file(char *base, Size size, int flags)
+{
+#ifndef WIN32
+	if (base != NULL && size > 0)
+		(void) msync(base, size, flags);
+#endif
+}
+
+/*
+ * Prepare the result of a set-returning function: its rows are to be added to
+ * rsinfo->setResult with the descriptor rsinfo->setDesc.
+ */
+static ReturnSetInfo *
+cc_init_srf(FunctionCallInfo fcinfo)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	MemoryContext oldcontext;
+	TupleDesc	tupdesc;
+
+	/* check to see if caller supports us returning a tuplestore */
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("set-valued function called in context that cannot accept a set")));
+	if (!(rsinfo->allowedModes & SFRM_Materialize))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("materialize mode required, but it is not allowed in this context")));
+
+	/* the returned data structures must be in a long-lived context */
+	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+
+	/* Build a tuple descriptor for our result type */
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tuplestore_begin_heap(true, false, work_mem);
+	rsinfo->setDesc = tupdesc;
+
+	MemoryContextSwitchTo(oldcontext);
+
+	return rsinfo;
+}
+
+/*
+ * ===========================================================================
  * lastlog implementation
  * ===========================================================================
  */
@@ -2533,6 +2716,41 @@ ll_slot(uint32 i)
 	return (LastlogEntry *) (ll_mmap_base
 							 + MAXALIGN(sizeof(LastlogFileHeader))
 							 + (Size) i * ll_record_stride);
+}
+
+/* Terminate the strings of a record that comes from a file. */
+static void
+ll_terminate_strings(LastlogEntry *e)
+{
+	e->username[NAMEDATALEN - 1] = '\0';
+	e->remote_host[LASTLOG_HOST_LEN - 1] = '\0';
+	((char *) e)[ll_record_stride - 1] = '\0';
+}
+
+/*
+ * Add a record to the ring in two steps: ll_new_record() returns the next
+ * slot, emptied, and once it is filled ll_commit_record() makes it visible.
+ * The caller holds the lastlog lock exclusively.
+ */
+static LastlogEntry *
+ll_new_record(void)
+{
+	LastlogEntry *e = ll_slot(ll_hdr->head);
+
+	memset(e, 0, ll_record_stride);
+	return e;
+}
+
+static void
+ll_commit_record(LastlogEntry *e)
+{
+	e->seqno = ++ll_hdr->seqno;
+	pg_write_barrier();
+	e->complete = true;
+
+	ll_hdr->head = (ll_hdr->head + 1) % ll_hdr->capacity;
+	if (ll_hdr->nused < ll_hdr->capacity)
+		ll_hdr->nused++;
 }
 
 /*
@@ -2567,66 +2785,15 @@ lastlog_memsize(void)
 	return MAXALIGN(size);
 }
 
-/*
- * Map (creating/sizing if necessary) the lastlog history file.  Runs in every
- * process that executes the shmem startup hook; the mapping is process-local.
- */
+/* Map the lastlog history file. */
 static void
 lastlog_mmap_attach(void)
 {
-	Size	filesize;
-
-	filesize = MAXALIGN(sizeof(LastlogFileHeader))
-		+ (Size) lastlog_max * ll_record_stride;
 	/* round up to a multiple of BLCKSZ to please pgBackRest backups */
-	filesize = TYPEALIGN(BLCKSZ, filesize);
-	ll_mmap_size = filesize;
-
-#ifndef WIN32
-	{
-		int		fd;
-
-		fd = BasicOpenFile(LASTLOG_DUMP_FILE, O_RDWR | O_CREAT | PG_BINARY);
-		if (fd < 0)
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not open lastlog file \"%s\": %m",
-							LASTLOG_DUMP_FILE)));
-
-		if (ftruncate(fd, (off_t) filesize) != 0)
-		{
-			int		save_errno = errno;
-
-			close(fd);
-			errno = save_errno;
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not size lastlog file \"%s\": %m",
-							LASTLOG_DUMP_FILE)));
-		}
-
-		ll_mmap_base = mmap(NULL, filesize, PROT_READ | PROT_WRITE,
-							MAP_SHARED, fd, 0);
-		close(fd);				/* the mapping outlives the fd */
-		if (ll_mmap_base == MAP_FAILED)
-		{
-			ll_mmap_base = NULL;
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not mmap lastlog file \"%s\": %m",
-							LASTLOG_DUMP_FILE)));
-		}
-	}
-#else
-	/*
-	 * Windows path: must be implemented with CreateFileMapping /
-	 * MapViewOfFile on a real file handle (not the paging file).  Left as a
-	 * follow-up; mmap-based persistence is currently POSIX-only.
-	 */
-	ereport(FATAL,
-			(errmsg("credcheck.lastlog is not yet supported on Windows")));
-#endif
-
+	ll_mmap_size = TYPEALIGN(BLCKSZ,
+							 MAXALIGN(sizeof(LastlogFileHeader))
+							 + (Size) lastlog_max * ll_record_stride);
+	ll_mmap_base = cc_map_file(LASTLOG_DUMP_FILE, ll_mmap_size, "lastlog");
 	ll_hdr = (LastlogFileHeader *) ll_mmap_base;
 }
 
@@ -2663,9 +2830,7 @@ lastlog_check_ring(void)
 
 		if (e->seqno == 0)
 			continue;
-		e->username[NAMEDATALEN - 1] = '\0';
-		e->remote_host[LASTLOG_HOST_LEN - 1] = '\0';
-		((char *) e)[ll_record_stride - 1] = '\0';
+		ll_terminate_strings(e);
 		if (e->seqno > seqno)
 		{
 			seqno = e->seqno;
@@ -2766,19 +2931,13 @@ lastlog_restore(const char *old)
 		if (e->seqno == 0 || !e->complete)
 			continue;
 
-		new = ll_slot(ll_hdr->head);
-		memset(new, 0, ll_record_stride);
+		new = ll_new_record();
 		memcpy(new, e, LASTLOG_BASE_SIZE + query_len);
-		new->username[NAMEDATALEN - 1] = '\0';
-		new->remote_host[LASTLOG_HOST_LEN - 1] = '\0';
-		((char *) new)[ll_record_stride - 1] = '\0';
+		new->complete = false;
+		ll_terminate_strings(new);
 		if (query_len > 0)
 			new->last_query[query_len - 1] = '\0';
-		new->seqno = ++ll_hdr->seqno;
-
-		ll_hdr->head = (ll_hdr->head + 1) % ll_hdr->capacity;
-		if (ll_hdr->nused < ll_hdr->capacity)
-			ll_hdr->nused++;
+		ll_commit_record(new);
 	}
 	ereport(LOG,
 			(errmsg("credcheck: lastlog resized from %u to %u records, %u in use",
@@ -2797,19 +2956,11 @@ lastlog_append_marker(LastlogType type)
 	if (!ll_hdr)
 		return;
 
-	e = ll_slot(ll_hdr->head);
-	memset(e, 0, ll_record_stride);
+	e = ll_new_record();
 	e->type = type;
 	e->login_time = GetCurrentTimestamp();
 	e->pid = (type == LL_BOOT) ? PostmasterPid : 0;
-	e->active = false;
-	e->seqno = ++ll_hdr->seqno;
-	pg_write_barrier();
-	e->complete = true;
-
-	ll_hdr->head = (ll_hdr->head + 1) % ll_hdr->capacity;
-	if (ll_hdr->nused < ll_hdr->capacity)
-		ll_hdr->nused++;
+	ll_commit_record(e);
 
 	lastlog_msync(MS_ASYNC);
 }
@@ -2884,8 +3035,7 @@ lastlog_finalize_session(int code, Datum arg)
 		return;
 	}
 
-	e = ll_slot(ll_hdr->head);
-	memset(e, 0, ll_record_stride);
+	e = ll_new_record();
 	e->type = LL_USER;
 	strlcpy(e->username, a->username, NAMEDATALEN);
 	e->pid = a->pid;
@@ -2893,16 +3043,9 @@ lastlog_finalize_session(int code, Datum arg)
 	e->remote_port = a->remote_port;
 	e->login_time = a->login_time;
 	e->logout_time = GetCurrentTimestamp();
-	e->active = false;
 	if (lastlog_track_query && a->last_query)
 		strlcpy(e->last_query, a->last_query, lastlog_query_size);
-	e->seqno = ++ll_hdr->seqno;
-	pg_write_barrier();
-	e->complete = true;
-
-	ll_hdr->head = (ll_hdr->head + 1) % ll_hdr->capacity;
-	if (ll_hdr->nused < ll_hdr->capacity)
-		ll_hdr->nused++;
+	ll_commit_record(e);
 
 	a->in_use = false;
 	LWLockRelease(lastlog->lock);
@@ -2969,10 +3112,7 @@ lastlog_track_last_query(const char *query_string, int location, int len)
 static void
 lastlog_msync(int flags)
 {
-#ifndef WIN32
-	if (ll_mmap_base != NULL && ll_mmap_size > 0)
-		(void) msync(ll_mmap_base, ll_mmap_size, flags);
-#endif
+	cc_sync_file(ll_mmap_base, ll_mmap_size, flags);
 }
 
 /*
@@ -2993,10 +3133,7 @@ lastlog_shmem_startup(void)
 		return;
 
 	/* restart within the postmaster: release the previous mapping */
-#ifndef WIN32
-	if (ll_mmap_base != NULL && ll_mmap_size > 0)
-		(void) munmap(ll_mmap_base, ll_mmap_size);
-#endif
+	cc_unmap_file(ll_mmap_base, ll_mmap_size);
 	lastlog = NULL;
 	ll_mmap_base = NULL;
 	ll_hdr = NULL;
@@ -3173,6 +3310,49 @@ ll_text_datum(const char *str)
 }
 
 /*
+ * Add a row to the result of credcheck_lastlog(). The columns are NULL for the
+ * strings that are NULL, and for the pid and the dates that are 0. 'end' is
+ * used to compute the duration.
+ */
+static void
+ll_put_row(ReturnSetInfo *rsinfo, const char *type, const char *username, int pid,
+		   const char *remote_host, int remote_port, TimestampTz login_time,
+		   TimestampTz logout_time, TimestampTz end, const char *status,
+		   const char *query)
+{
+	Datum		values[PG_LASTLOG_COLS];
+	bool		nulls[PG_LASTLOG_COLS];
+
+	memset(values, 0, sizeof(values));
+	memset(nulls, true, sizeof(nulls));
+
+#define SET_COL(col, isset, datum) \
+	do { \
+		if (isset) \
+		{ \
+			values[col] = (datum); \
+			nulls[col] = false; \
+		} \
+	} while (0)
+
+	SET_COL(0, true, CStringGetTextDatum(type));
+	SET_COL(1, username != NULL, ll_text_datum(username));
+	SET_COL(2, pid != 0, Int32GetDatum(pid));
+	SET_COL(3, remote_host != NULL, CStringGetTextDatum(remote_host));
+	SET_COL(4, remote_host != NULL, Int32GetDatum(remote_port));
+	SET_COL(5, true, TimestampTzGetDatum(login_time));
+	SET_COL(6, logout_time != 0, TimestampTzGetDatum(logout_time));
+	SET_COL(7, end != 0, DirectFunctionCall2(timestamptz_age,
+											 TimestampTzGetDatum(end),
+											 TimestampTzGetDatum(login_time)));
+	SET_COL(8, true, CStringGetTextDatum(status));
+	SET_COL(9, query != NULL && query[0] != '\0', ll_text_datum(query));
+#undef SET_COL
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/*
  * SQL-callable SRF returning the merged view of live sessions (from active[])
  * and the history ring (from the mmap file), newest first.
  */
@@ -3180,40 +3360,25 @@ PG_FUNCTION_INFO_V1(credcheck_lastlog);
 Datum
 credcheck_lastlog(PG_FUNCTION_ARGS)
 {
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	TupleDesc		tupdesc;
-	Tuplestorestate *tupstore;
-	MemoryContext	per_query_ctx;
+	ReturnSetInfo  *rsinfo;
 	MemoryContext	oldcontext;
 	MemoryContext	row_ctx;
+	uint32			idx;
+	uint32			k;
 	int				i;
 	/*
-	* The last query of a session can contain any data the application sent,
-	* not only passwords. Like pg_password_history.password_hash, show it only
-	* to the superusers; the members of pg_read_all_stats get a NULL.
-	*/
-	bool show_query = superuser();
+	 * The last query of a session can contain any data the application sent,
+	 * not only passwords. Like pg_password_history.password_hash, show it only
+	 * to the superusers; the members of pg_read_all_stats get a NULL.
+	 */
+	bool			show_query = superuser() && lastlog_track_query;
 
 	if (!lastlog_enabled || lastlog == NULL || ll_hdr == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("credcheck.lastlog is disabled")));
 
-	if (rsinfo == NULL || !(rsinfo->allowedModes & SFRM_Materialize))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("set-valued function called in context that cannot accept a set")));
-
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "return type must be a row type");
-
-	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
-	oldcontext = MemoryContextSwitchTo(per_query_ctx);
-	tupstore = tuplestore_begin_heap(true, false, work_mem);
-	rsinfo->returnMode = SFRM_Materialize;
-	rsinfo->setResult = tupstore;
-	rsinfo->setDesc = tupdesc;
-	MemoryContextSwitchTo(oldcontext);
+	rsinfo = cc_init_srf(fcinfo);
 
 	/* the memory used by each row is released once it is stored */
 	row_ctx = AllocSetContextCreate(CurrentMemoryContext, "credcheck lastlog row",
@@ -3225,115 +3390,43 @@ credcheck_lastlog(PG_FUNCTION_ARGS)
 	/* live sessions first (still logged in) */
 	for (i = 0; i < lastlog->nactive_slots; i++)
 	{
-		Datum		values[PG_LASTLOG_COLS];
-		bool		nulls[PG_LASTLOG_COLS];
 		LastlogActive *a = &lastlog->active[i];
 
 		if (!a->in_use)
 			continue;
 
-		MemSet(values, 0, sizeof(values));
-		MemSet(nulls, 0, sizeof(nulls));
-
-		values[0] = CStringGetTextDatum("user");
-		values[1] = ll_text_datum(a->username);
-		values[2] = Int32GetDatum(a->pid);
-		values[3] = CStringGetTextDatum(a->remote_host);
-		values[4] = Int32GetDatum(a->remote_port);
-		values[5] = TimestampTzGetDatum(a->login_time);
-		nulls[6] = true;		/* logout_time */
-		values[7] = DirectFunctionCall2(timestamptz_age,
-						TimestampTzGetDatum(GetCurrentTimestamp()),
-						TimestampTzGetDatum(a->login_time));
-		values[8] = CStringGetTextDatum("still connected");
-		if (show_query && lastlog_track_query && a->last_query && a->last_query[0] != '\0')
-			values[9] = ll_text_datum(a->last_query);
-		else
-			nulls[9] = true;
-
-		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+		ll_put_row(rsinfo, "user", a->username, a->pid, a->remote_host,
+				   a->remote_port, a->login_time, 0, GetCurrentTimestamp(),
+				   "still connected", show_query ? a->last_query : NULL);
 		MemoryContextReset(row_ctx);
 	}
 
 	/* then the history ring, newest first */
-	if (ll_hdr->nused > 0)
+	idx = ll_hdr->head;
+	for (k = 0; k < ll_hdr->nused; k++)
 	{
-		uint32		n = ll_hdr->nused;
-		uint32		idx = (ll_hdr->head + ll_hdr->capacity - 1) % ll_hdr->capacity;
-		uint32		k;
+		LastlogEntry *e;
 
-		for (k = 0; k < n; k++)
+		idx = (idx + ll_hdr->capacity - 1) % ll_hdr->capacity;
+		e = ll_slot(idx);
+
+		if (!e->complete || e->seqno == 0)
+			continue;
+
+		if (e->type == LL_BOOT || e->type == LL_SHUTDOWN || e->type == LL_CRASH)
 		{
-			LastlogEntry *e = ll_slot(idx);
-			Datum		values[PG_LASTLOG_COLS];
-			bool		nulls[PG_LASTLOG_COLS];
-			const char *tname;
+			const char *type = (e->type == LL_BOOT) ? "boot" :
+				(e->type == LL_SHUTDOWN) ? "shutdown" : "crash";
 
-			if (e->complete && e->seqno != 0)
-			{
-				MemSet(values, 0, sizeof(values));
-				MemSet(nulls, 0, sizeof(nulls));
-
-				switch (e->type)
-				{
-					case LL_BOOT:		tname = "boot";		break;
-					case LL_SHUTDOWN:	tname = "shutdown";	break;
-					case LL_CRASH:		tname = "crash";	break;
-					default:			tname = "user";		break;
-				}
-				values[0] = CStringGetTextDatum(tname);
-
-				if (e->type == LL_USER)
-					values[1] = ll_text_datum(e->username);
-				else
-					nulls[1] = true;
-
-				if (e->pid != 0)
-					values[2] = Int32GetDatum(e->pid);
-				else
-					nulls[2] = true;
-
-				if (e->type == LL_USER)
-				{
-					values[3] = CStringGetTextDatum(e->remote_host);
-					values[4] = Int32GetDatum(e->remote_port);
-				}
-				else
-				{
-					nulls[3] = true;
-					nulls[4] = true;
-				}
-
-				values[5] = TimestampTzGetDatum(e->login_time);
-
-				if (e->logout_time != 0)
-				{
-					values[6] = TimestampTzGetDatum(e->logout_time);
-					values[7] = DirectFunctionCall2(timestamptz_age,
-								TimestampTzGetDatum(e->logout_time),
-								TimestampTzGetDatum(e->login_time));
-				}
-				else
-				{
-					nulls[6] = true;
-					nulls[7] = true;
-				}
-
-				values[8] = CStringGetTextDatum(
-					e->type == LL_USER ? "disconnected" : tname);
-
-				if (show_query && e->type == LL_USER && lastlog_track_query
-					&& e->last_query[0] != '\0')
-					values[9] = ll_text_datum(e->last_query);
-				else
-					nulls[9] = true;
-
-				tuplestore_putvalues(tupstore, tupdesc, values, nulls);
-				MemoryContextReset(row_ctx);
-			}
-
-			idx = (idx + ll_hdr->capacity - 1) % ll_hdr->capacity;
+			ll_put_row(rsinfo, type, NULL, e->pid, NULL, 0, e->login_time,
+					   e->logout_time, e->logout_time, type, NULL);
 		}
+		else
+			ll_put_row(rsinfo, "user", e->username, e->pid, e->remote_host,
+					   e->remote_port, e->login_time, e->logout_time,
+					   e->logout_time, "disconnected",
+					   show_query ? e->last_query : NULL);
+		MemoryContextReset(row_ctx);
 	}
 
 	LWLockRelease(lastlog->lock);
@@ -3493,15 +3586,7 @@ _PG_init(void)
 	 * the postmaster process.)  We'll allocate or attach to the shared
 	 * resources in pgph_shmem_startup().
 	 */
-	RequestAddinShmemSpace(pgph_memsize());
-	RequestNamedLWLockTranche(PGPH_TRANCHE_NAME, 1);
-	RequestAddinShmemSpace(pgaf_memsize());
-	RequestNamedLWLockTranche(PGAF_TRANCHE_NAME, 1);
-	if (lastlog_enabled)
-	{
-		RequestAddinShmemSpace(lastlog_memsize());
-		RequestNamedLWLockTranche(LASTLOG_TRANCHE_NAME, 1);
-	}
+	credcheck_shmem_request();
 #else
 	MarkGUCPrefixReserved("credcheck");
 	MarkGUCPrefixReserved("credcheck_internal");
@@ -3627,16 +3712,11 @@ cc_run_utility(PEL_PROCESSUTILITY_PROTO)
 static bool
 alter_role_has_password(AlterRoleStmt *stmt)
 {
-	ListCell   *option;
+	DefElem    *dpassword;
+	DefElem    *dvalidUntil;
 
-	foreach(option, stmt->options)
-	{
-		DefElem    *defel = (DefElem *) lfirst(option);
-
-		if (strcmp(defel->defname, "password") == 0)
-			return true;
-	}
-	return false;
+	(void) get_role_options(stmt->options, &dpassword, &dvalidUntil);
+	return dpassword != NULL;
 }
 
 /* Return true if 'password' is the password currently stored for the role. */
@@ -3677,8 +3757,7 @@ is_current_password(const char *rolename, const char *password)
 static void
 cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 {
-	char load_roleid[NAMEDATALEN] = {0};
-	Oid roleid = InvalidOid;
+	char	   *created_role = NULL;	/* CREATE ROLE */
 	bool use_superuser_priv = false;
 	Oid     save_userid;
 	int     save_sec_context;
@@ -3701,27 +3780,30 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 	elog(DEBUG1, "Start cc_ProcessUtility()");
 
-	/*
-	 * The statement is parsed at this point, its text can be masked in place
-	 * so that the modules keeping it, pg_stat_statements for example, do not
-	 * get the password. The log hook cannot do it, see fix_log().
-	 */
-	if (no_password_logging && context == PROCESS_UTILITY_TOPLEVEL &&
-		query_has_password(queryString))
-		mask_passwords((char *) queryString);
-
-	/*
-	 * The text of a statement executed by a function or a DO block can be a
-	 * constant or be reused: give a masked copy to the next modules. Not for
-	 * the scripts of extensions, that are given as a whole for each statement.
-	 */
-	if (no_password_logging && context != PROCESS_UTILITY_TOPLEVEL &&
-		!creating_extension && query_has_password(queryString))
+	if (no_password_logging && query_has_password(queryString))
 	{
-		char	   *masked = pstrdup(queryString);
+		/*
+		 * The statement is parsed at this point, its text can be masked in
+		 * place so that the modules keeping it, pg_stat_statements for
+		 * example, do not get the password. The log hook cannot do it, see
+		 * fix_log().
+		 */
+		if (context == PROCESS_UTILITY_TOPLEVEL)
+			mask_passwords((char *) queryString);
 
-		mask_passwords(masked);
-		queryString = masked;
+		/*
+		 * The text of a statement executed by a function or a DO block can be
+		 * a constant or be reused: give a masked copy to the next modules. Not
+		 * for the scripts of extensions, that are given as a whole for each
+		 * statement.
+		 */
+		else if (!creating_extension)
+		{
+			char	   *masked = pstrdup(queryString);
+
+			mask_passwords(masked);
+			queryString = masked;
+		}
 	}
 
 	/*
@@ -3814,7 +3896,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 		login_user = (MyProcPort != NULL) ? MyProcPort->user_name :
 			GetUserNameFromId(GetSessionUserId(), true);
-		if (login_user == NULL || !is_in_whitelist(login_user, username_whitelist))
+		if ((disallow_change_password || force_change) &&
+			(login_user == NULL || !is_in_whitelist(login_user, username_whitelist)))
 		{
 			/*
 			 * When disallow_change_password is enable we return
@@ -3837,9 +3920,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			 */
 			if (nodeTag(parsetree) != T_AlterRoleStmt && force_change
 				&& !is_force_change_allowed_stmt(parsetree))
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-							errmsg(gettext_noop("you must change your password first."))));
+				must_change_password_error();
 
 			/*
 			 * The only ALTER ROLE allowed while a password change is forced
@@ -3854,9 +3935,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 				if (!alter_role_has_password(astmt)
 					|| get_rolespec_oid(astmt->role, true) != GetAuthenticatedUserId())
-					ereport(ERROR,
-							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-								errmsg(gettext_noop("you must change your password first."))));
+					must_change_password_error();
 			}
 		}
 
@@ -3882,11 +3961,10 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			case T_AlterRoleStmt:
 			{
 				AlterRoleStmt *stmt = (AlterRoleStmt *)parsetree;
-				ListCell      *option;
-				bool	   has_other_option = false;
+				bool	   has_other_option;
 				bool	   skip_valid_policy = false;
-				DefElem    *dvalidUntil = NULL;
-				DefElem    *dpassword = NULL;
+				DefElem    *dvalidUntil;
+				DefElem    *dpassword;
 
 				/*
 				 * Protect against attacks via ALTER ROLE current_role.
@@ -3917,33 +3995,14 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 					is_in_whitelist(stmt->role->rolename, password_valid_whitelist);
 
 				/* Extract options from the statement node tree */
-				foreach(option, stmt->options)
-				{
-					DefElem    *defel = (DefElem *) lfirst(option);
-
-					if (strcmp(defel->defname, "password") == 0)
-					{
-						dpassword = defel;
-					}
-					else if (strcmp(defel->defname, "validUntil") == 0)
-					{
-						dvalidUntil = defel;
-					}
-					else
-					{
-						/* any other role option (SUPERUSER, CREATEROLE, ...) */
-						has_other_option = true;
-					}
-				}
+				has_other_option = get_role_options(stmt->options, &dpassword, &dvalidUntil);
 
 				/*
 				 * PASSWORD NULL removes the password, this is not the
 				 * password change that is expected.
 				 */
 				if ((dpassword == NULL || dpassword->arg == NULL) && force_change)
-						ereport(ERROR,
-							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-								errmsg(gettext_noop("you must change your password first."))));
+					must_change_password_error();
 
 				/*
 				 * Only one change per transaction, or the initial password could
@@ -3992,31 +4051,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				if (!dvalidUntil && dpassword != NULL && dpassword->arg != NULL
 					&& password_valid_until > 0 && !skip_valid_policy)
 				{
-					Timestamp dt_now = GetCurrentTimestamp();
-					struct pg_tm tt, *tm = &tt;
-					fsec_t	  fsec;
-					int	     julian;
-					char	    *validuntil;
-					int	     tz;
-
-					if (timestamp2tm(dt_now, &tz, tm, &fsec, NULL, session_timezone) != 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
-								 errmsg("timestamp out of range")));
-
-					/*
-					 * Add credcheck.password_valid_until days by converting to and from Julian.
-					 */
-					julian = date2j(tm->tm_year, tm->tm_mon, tm->tm_mday);
-					if (pg_add_s32_overflow(julian, password_valid_until+1, &julian) ||
-						julian < 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
-								 errmsg("timestamp out of range")));
-					j2date(julian, &tm->tm_year, &tm->tm_mon, &tm->tm_mday);
-					validuntil = psprintf("%d-%d-%d", tm->tm_year, tm->tm_mon, tm->tm_mday);
-					dvalidUntil = makeDefElem("validUntil", (Node *) makeString(validuntil), -1);
-					((AlterRoleStmt *)parsetree)->options = lappend(((AlterRoleStmt *)parsetree)->options, dvalidUntil);
+					dvalidUntil = make_valid_until(password_valid_until);
+					stmt->options = lappend(stmt->options, dvalidUntil);
 					/*
 					 * As we modify the VALID UNTIL clause it will generate an error message
 					 * when the user changes his password:
@@ -4032,20 +4068,17 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 						use_superuser_priv = true;
 				}
 
-				/* when a valid until date is set check that it is > to password_valid_until */
-				if (dvalidUntil && dvalidUntil->arg && password_valid_until > 0 && !skip_valid_policy)
+				/* check that the valid until date is within the limits of days */
+				if (dvalidUntil && dvalidUntil->arg && !skip_valid_policy
+					&& (password_valid_until > 0 || password_valid_max > 0))
 				{
-					int valid_until = check_valid_until(strVal(dvalidUntil->arg));
-					if (valid_until < password_valid_until)
+					int valid_days = check_valid_until(strVal(dvalidUntil->arg));
+
+					if (password_valid_until > 0 && valid_days < password_valid_until)
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("the VALID UNTIL option must have a date older than %d days"), password_valid_until)));
-				}
-				/* check that the valid until date is not under the limit of days */
-				if (dvalidUntil && dvalidUntil->arg && !skip_valid_policy)
-				{
-					int valid_max = check_valid_until(strVal(dvalidUntil->arg));
-					if (password_valid_max > 0 && valid_max > password_valid_max)
+					if (password_valid_max > 0 && valid_days > password_valid_max)
 						ereport(ERROR,
 							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 								errmsg(gettext_noop("the VALID UNTIL option must NOT have a date beyond %d days"), password_valid_max)));
@@ -4061,10 +4094,6 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 			case T_CreateRoleStmt:
 			{
 				CreateRoleStmt *stmt = (CreateRoleStmt *)parsetree;
-				ListCell	*option;
-				int	     valid_until = 0;
-				int	     valid_max = 0;
-				bool	    has_valid_until = false; 
 				/*
 				 * At role creation credcheck.password_valid_min, when set,
 				 * takes precedence over credcheck.password_valid_until. This
@@ -4083,8 +4112,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 										(password_valid_min > 0) ?
 										password_valid_min : password_valid_until;
 				int	     max_valid = skip_valid_policy ? 0 : password_valid_max;
-				DefElem    *dpassword = NULL;
-				DefElem    *dvalidUntil = NULL;
+				DefElem    *dpassword;
+				DefElem    *dvalidUntil;
 
 				if (is_in_whitelist(stmt->role, username_whitelist))
 					break;
@@ -4093,19 +4122,8 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				username_check(stmt->role, NULL);
 
 				/* Extract options from the statement node tree */
-				foreach(option, stmt->options)
-				{
-					DefElem    *defel = (DefElem *) lfirst(option);
+				(void) get_role_options(stmt->options, &dpassword, &dvalidUntil);
 
-					if (strcmp(defel->defname, "password") == 0)
-					{
-						dpassword = defel;
-					}
-					else if (strcmp(defel->defname, "validUntil") == 0)
-					{
-						dvalidUntil = defel;
-					}
-				}
 				if (dpassword && dpassword->arg)
 				{
 					/* checked and saved into the history on success */
@@ -4120,63 +4138,36 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 				 */
 				if (!dvalidUntil && create_valid > 0)
 				{
-					Timestamp dt_now = GetCurrentTimestamp();
-					struct pg_tm tt, *tm = &tt;
-					fsec_t	  fsec;
-					int	     julian;
-					char	    *validuntil;
-					int	     tz;
-
-					if (timestamp2tm(dt_now, &tz, tm, &fsec, NULL, session_timezone) != 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
-								 errmsg("timestamp out of range")));
-
-					/*
-					 * Add credcheck.password_valid_until days by converting to and from Julian.
-					 */
-					julian = date2j(tm->tm_year, tm->tm_mon, tm->tm_mday);
-					if (pg_add_s32_overflow(julian, create_valid+1, &julian) ||
-						julian < 0)
-						ereport(ERROR,
-								(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
-								 errmsg("timestamp out of range")));
-					j2date(julian, &tm->tm_year, &tm->tm_mon, &tm->tm_mday);
-					validuntil = psprintf("%d-%d-%d", tm->tm_year, tm->tm_mon, tm->tm_mday);
-					dvalidUntil = makeDefElem("validUntil", (Node *) makeString(validuntil), 1);
-					((CreateRoleStmt *)parsetree)->options = lappend(((CreateRoleStmt *)parsetree)->options, dvalidUntil);
+					dvalidUntil = make_valid_until(create_valid);
+					stmt->options = lappend(stmt->options, dvalidUntil);
 				}
 
-				if (dvalidUntil && dvalidUntil->arg && create_valid > 0)
+				if (create_valid > 0 || max_valid > 0)
 				{
-					valid_until = check_valid_until(strVal(dvalidUntil->arg));
-					has_valid_until = true;
+					int			valid_days;
+
+					/* check that a VALID UNTIL option is present */
+					if (dvalidUntil == NULL || dvalidUntil->arg == NULL)
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("require a VALID UNTIL option"))));
+
+					valid_days = check_valid_until(strVal(dvalidUntil->arg));
+
+					/* check that a minimum number of days for password validity is defined */
+					if (create_valid > 0 && valid_days < create_valid)
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("require a VALID UNTIL option with a date older than %d days"), create_valid)));
+
+					/* check that we do not exceed the number of days for password validity */
+					if (max_valid > 0 && valid_days > max_valid)
+						ereport(ERROR,
+							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+								errmsg(gettext_noop("require a VALID UNTIL option with a date NOT beyond %d days"), max_valid)));
 				}
-				if (dvalidUntil && dvalidUntil->arg && max_valid > 0)
-				{
-					valid_max = check_valid_until(strVal(dvalidUntil->arg));
-					has_valid_until = true;
-				}
 
-				/* check that a VALID UNTIL option is present */
-				if ( !has_valid_until && (create_valid > 0 || max_valid > 0) )
-					ereport(ERROR,
-						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-							errmsg(gettext_noop("require a VALID UNTIL option"))));
-
-				/* check that a minimum number of days for password validity is defined */
-				if (create_valid > 0 && valid_until < create_valid)
-					ereport(ERROR,
-						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-							errmsg(gettext_noop("require a VALID UNTIL option with a date older than %d days"), create_valid)));
-
-				/* check that we do not exceed the number of days for password validity */
-				if (max_valid > 0 && valid_max > max_valid)
-					ereport(ERROR,
-						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-							errmsg(gettext_noop("require a VALID UNTIL option with a date NOT beyond %d days"), max_valid)));
-
-				strcpy(load_roleid, stmt->role);
+				created_role = pstrdup(stmt->role);
 
 				break;
 			}
@@ -4188,14 +4179,7 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 
 	/* The password change must be done using SU privilege */
 	if (use_superuser_priv)
-	{
-		/* Get current user's Oid and security context */
-		GetUserIdAndSecContext(&save_userid, &save_sec_context);
-		/* Become superuser */
-		SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, save_sec_context
-							| SECURITY_LOCAL_USERID_CHANGE
-							| SECURITY_RESTRICTED_OPERATION);
-	}
+		become_superuser(&save_userid, &save_sec_context);
 
 	cc_run_utility(PEL_PROCESSUTILITY_ARGS);
 
@@ -4250,19 +4234,11 @@ cc_ProcessUtility(PEL_PROCESSUTILITY_PROTO)
 	}
 
 	/*
-	 * Same contexts as the checks above: a role created from a DO block or a
-	 * function must change its password at first login too.
+	 * Set in the same contexts as the checks above: a role created from a DO
+	 * block or a function must change its password at first login too.
 	 */
-	if (IN_USER_SESSION &&
-		(context == PROCESS_UTILITY_TOPLEVEL || context == PROCESS_UTILITY_QUERY))
-	{
-		if (load_roleid[0] != '\0')
-			roleid = get_role_oid(load_roleid, true);
-
-		/* set force change password option if password_change_first_login is set */
-		if (password_change_first_login && roleid != InvalidOid)
-			set_force_change_password(InvalidOid, roleid, "true");
-	}
+	if (password_change_first_login && created_role != NULL)
+		set_force_change_password(InvalidOid, get_role_oid(created_role, true), "true");
 
 	elog(DEBUG1, "End cc_ProcessUtility()");
 }
@@ -4347,49 +4323,11 @@ static void
 pgph_mmap_attach(void)
 {
 	uint32	nbuckets = (uint32) pgph_max;
-	Size	filesize;
 
-	filesize = pgph_slots_off(nbuckets) + (Size) pgph_max * sizeof(PgphSlot);
-	filesize = TYPEALIGN(BLCKSZ, filesize);		/* pgBackRest-friendly */
-	pgph_mmap_size = filesize;
-
-#ifndef WIN32
-	{
-		int		fd;
-
-		fd = BasicOpenFile(PGPH_DUMP_FILE, O_RDWR | O_CREAT | PG_BINARY);
-		if (fd < 0)
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not open password history file \"%s\": %m",
-							PGPH_DUMP_FILE)));
-		if (ftruncate(fd, (off_t) filesize) != 0)
-		{
-			int		save_errno = errno;
-
-			close(fd);
-			errno = save_errno;
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not size password history file \"%s\": %m",
-							PGPH_DUMP_FILE)));
-		}
-		pgph_base = mmap(NULL, filesize, PROT_READ | PROT_WRITE,
-						 MAP_SHARED, fd, 0);
-		close(fd);
-		if (pgph_base == MAP_FAILED)
-		{
-			pgph_base = NULL;
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not mmap password history file \"%s\": %m",
-							PGPH_DUMP_FILE)));
-		}
-	}
-#else
-	ereport(FATAL,
-			(errmsg("credcheck password history mmap store is not yet supported on Windows")));
-#endif
+	/* the size is a multiple of BLCKSZ to be pgBackRest-friendly */
+	pgph_mmap_size = TYPEALIGN(BLCKSZ,
+							   pgph_slots_off(nbuckets) + (Size) pgph_max * sizeof(PgphSlot));
+	pgph_base = cc_map_file(PGPH_DUMP_FILE, pgph_mmap_size, "password history");
 
 	pgph_hdr = (PgphMmapHeader *) pgph_base;
 	pgph_buckets = (int32 *) (pgph_base + pgph_bucket_off());
@@ -4648,10 +4586,7 @@ pgph_tab_rekey(pgphEntry *entry, pgphHashKey *newkey)
 static void
 pgph_msync(int flags)
 {
-#ifndef WIN32
-	if (pgph_base != NULL && pgph_mmap_size > 0)
-		(void) msync(pgph_base, pgph_mmap_size, flags);
-#endif
+	cc_sync_file(pgph_base, pgph_mmap_size, flags);
 }
 
 /*
@@ -4829,17 +4764,10 @@ pgaf_memsize(void)
 }
 
 
-#if PG_VERSION_NUM >= 150000
+/* Request the shared resources, from _PG_init() before PostgreSQL 15. */
 static void
-pghist_shmem_request(void)
+credcheck_shmem_request(void)
 {
-	if (prev_shmem_request_hook)
-		prev_shmem_request_hook();
-
-	/*
-	 * If you change code here, don't forget to also report the modifications in
-	 * _PG_init() for pg14 and below.
-	 */
 	RequestAddinShmemSpace(pgph_memsize());
 	RequestNamedLWLockTranche(PGPH_TRANCHE_NAME, 1);
 	RequestAddinShmemSpace(pgaf_memsize());
@@ -4849,6 +4777,16 @@ pghist_shmem_request(void)
 		RequestAddinShmemSpace(lastlog_memsize());
 		RequestNamedLWLockTranche(LASTLOG_TRANCHE_NAME, 1);
 	}
+}
+
+#if PG_VERSION_NUM >= 150000
+static void
+pghist_shmem_request(void)
+{
+	if (prev_shmem_request_hook)
+		prev_shmem_request_hook();
+
+	credcheck_shmem_request();
 }
 #endif
 
@@ -4878,15 +4816,8 @@ pgph_shmem_startup(void)
 	pgphEntry  *migrated = NULL;
 	int32	migrated_n = 0;
 
-	/*
-	 * Reset in case this is a restart within the postmaster. The mapping of the
-	 * file is not released with the shared memory, do it here or there is one
-	 * more after each crash of a backend (issue #114).
-	 */
-#ifndef WIN32
-	if (pgph_base != NULL && pgph_mmap_size > 0)
-		(void) munmap(pgph_base, pgph_mmap_size);
-#endif
+	/* Reset in case this is a restart within the postmaster. */
+	cc_unmap_file(pgph_base, pgph_mmap_size);
 	pgph = NULL;
 	pgph_base = NULL;
 	pgph_hdr = NULL;
@@ -5172,11 +5103,7 @@ PG_FUNCTION_INFO_V1(pg_password_history);
 Datum
 pg_password_history(PG_FUNCTION_ARGS)
 {
-	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	TupleDesc	tupdesc;
-	Tuplestorestate *tupstore;
-	MemoryContext per_query_ctx;
-	MemoryContext oldcontext;
+	ReturnSetInfo *rsinfo;
 	int32		pos = 0;
 	pgphEntry  *entry;
 	/*
@@ -5193,30 +5120,7 @@ pg_password_history(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("credcheck must be loaded via shared_preload_libraries to use password history")));
 
-	/* check to see if caller supports us returning a tuplestore */
-	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("set-valued function called in context that cannot accept a set")));
-	if (!(rsinfo->allowedModes & SFRM_Materialize))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("materialize mode required, but it is not allowed in this context")));
-
-	/* Switch into long-lived context to construct returned data structures */
-	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
-	oldcontext = MemoryContextSwitchTo(per_query_ctx);
-
-	/* Build a tuple descriptor for our result type */
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "return type must be a row type");
-
-	tupstore = tuplestore_begin_heap(true, false, work_mem);
-	rsinfo->returnMode = SFRM_Materialize;
-	rsinfo->setResult = tupstore;
-	rsinfo->setDesc = tupdesc;
-
-	MemoryContextSwitchTo(oldcontext);
+	rsinfo = cc_init_srf(fcinfo);
 
 	/*
 	 * Get shared lock, iterate over the hashtable entries.
@@ -5244,7 +5148,7 @@ pg_password_history(PG_FUNCTION_ARGS)
 		else
 			nulls[i++] = true;
 
-		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 
 	/* clean up and return the tuplestore */
@@ -6433,11 +6337,7 @@ PG_FUNCTION_INFO_V1(pg_banned_role);
 Datum
 pg_banned_role(PG_FUNCTION_ARGS)
 {
-	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	TupleDesc	tupdesc;
-	Tuplestorestate *tupstore;
-	MemoryContext per_query_ctx;
-	MemoryContext oldcontext;
+	ReturnSetInfo *rsinfo;
 	HASH_SEQ_STATUS hash_seq;
 	pgafEntry  *entry;
 
@@ -6447,30 +6347,7 @@ pg_banned_role(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("credcheck must be loaded via shared_preload_libraries to use auth failure feature")));
 
-	/* check to see if caller supports us returning a tuplestore */
-	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("set-valued function called in context that cannot accept a set")));
-	if (!(rsinfo->allowedModes & SFRM_Materialize))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("materialize mode required, but it is not allowed in this context")));
-
-	/* Switch into long-lived context to construct returned data structures */
-	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
-	oldcontext = MemoryContextSwitchTo(per_query_ctx);
-
-	/* Build a tuple descriptor for our result type */
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "return type must be a row type");
-
-	tupstore = tuplestore_begin_heap(true, false, work_mem);
-	rsinfo->returnMode = SFRM_Materialize;
-	rsinfo->setResult = tupstore;
-	rsinfo->setDesc = tupdesc;
-
-	MemoryContextSwitchTo(oldcontext);
+	rsinfo = cc_init_srf(fcinfo);
 
 	/*
 	 * Get shared lock, iterate over the hashtable entries.
@@ -6499,7 +6376,7 @@ pg_banned_role(PG_FUNCTION_ARGS)
 		else
 			nulls[i++] = true;
 
-		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 
 	/* clean up and return the tuplestore */
@@ -6539,26 +6416,19 @@ cc_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	elog(DEBUG1, "cc_ExecutorStart()");
 
-	if (MyProcPort != NULL && NOT_IN_PARALLEL_WORKER)
-	{
-		/*
-		 * When first login we don't allow anything else than password change.
-		 * This rule is also checked in the ProcessUtility hook because we need
-		 * to allow the ALTER ROLE command to change the password. We must allow
-		 * SELECT CURRENT_USER which is sent by the \passwd command before
-		 * password change.
-		 */
-		if (debug_query_string != NULL && strcmp(debug_query_string, "SELECT CURRENT_USER") != 0)
-		{
-			if (!is_in_whitelist(MyProcPort->user_name, username_whitelist))
-			{
-				if (queryDesc->operation != CMD_UTILITY && force_change_password)
-						ereport(ERROR,
-							(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-								errmsg(gettext_noop("you must change your password first."))));
-			}
-		}
-	}
+	/*
+	 * When first login we don't allow anything else than password change.
+	 * This rule is also checked in the ProcessUtility hook because we need
+	 * to allow the ALTER ROLE command to change the password. We must allow
+	 * SELECT CURRENT_USER which is sent by the \passwd command before
+	 * password change.
+	 */
+	if (force_change_password && MyProcPort != NULL && NOT_IN_PARALLEL_WORKER
+		&& queryDesc->operation != CMD_UTILITY
+		&& debug_query_string != NULL
+		&& strcmp(debug_query_string, "SELECT CURRENT_USER") != 0
+		&& !is_in_whitelist(MyProcPort->user_name, username_whitelist))
+		must_change_password_error();
 
 	/*
 	 * Remember the last executed query for the lastlog view: only a statement
@@ -6602,9 +6472,7 @@ cc_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		&& MyProcPort != NULL && NOT_IN_PARALLEL_WORKER
 		&& debug_query_string == NULL && error_context_stack == NULL
 		&& !is_in_whitelist(MyProcPort->user_name, username_whitelist))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				 errmsg(gettext_noop("you must change your password first."))));
+		must_change_password_error();
 }
 
 /*
@@ -6666,14 +6534,7 @@ set_force_change_password(Oid databaseid, Oid roleid, char *valuestr)
 
 	/* The setting reseet must be done as SU */
 	if (need_priv_escalation)
-	{
-		/* Get current user's Oid and security context */
-		GetUserIdAndSecContext(&save_userid, &save_sec_context);
-		/* Become superuser */
-		SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, save_sec_context
-							| SECURITY_LOCAL_USERID_CHANGE
-							| SECURITY_RESTRICTED_OPERATION);
-	}
+		become_superuser(&save_userid, &save_sec_context);
 
 	/* Get the old tuple, if any. */
 	rel = table_open(DbRoleSettingRelationId, RowExclusiveLock);
